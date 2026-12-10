@@ -1,11 +1,11 @@
 # Repository-local tooling. Shared workflows are retired; see MISE-RETIREMENT.md.
 
 [tools]
-node                     = "lts"
-"npm:wrangler"           = "latest"
+node                     = "latest"
+"npm:wrangler" = "latest"
 "npm:@bitwarden/cli"     = "latest"   # Bitwarden client
-"github:jdx/fnox"        = "1.24"
-"github:nushell/nushell" = "0.112"
+"fnox" = "latest"
+"github:nushell/nushell" = "latest"
 
 [env]
 DEFAULT_ENV    = "production"
