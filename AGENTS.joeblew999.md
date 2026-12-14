@@ -35,7 +35,9 @@ A project's `fnox.toml` reads `Shared` through the global `shared` provider
 and its own folder through a `project` provider (bw profile `NodeWarden`).
 `~/.config/fnox/config.toml` holds only providers and `BW_SESSION`; never add
 secrets back to it. `vault:plan` shows where each secret goes, `vault:check`
-confirms every project can read what it lists, `vault:set NAME` adds a value,
+confirms every project can read what it lists (and says why one can't),
+`vault:set NAME` adds a value, `vault:rename OLD NEW` adopts a secret saved
+under an older name,
 `vault:list` shows names only. `vault:selftest` rehearses `vault:setup`
 against two throwaway local servers (`selftest:server 47871` / `47872`),
 typing at the real prompts.

@@ -261,6 +261,14 @@ flag "--folder <folder>" help="NodeWarden folder (only for a name no project lis
 raw         = true
 run         = 'nu scripts/vault.nu set "$usage_name" ${usage_folder:+--folder "$usage_folder"}'
 
+[tasks."vault:rename"]
+description = "Rename one NodeWarden item (a secret saved under an older name than the one a project now asks for) and move it to the folder the projects expect for the new name. An empty placeholder under the new name is replaced. Values never shown. Usage: mise run vault:rename OLD NEW. Needs vault:unlock."
+usage       = '''
+arg "<old>" help="Current item name in NodeWarden"
+arg "<new>" help="Name a project's fnox.toml asks for"
+'''
+run         = 'nu scripts/vault.nu rename "$usage_old" "$usage_new"'
+
 [tasks."vault:check"]
 description = "Check that every secret each joeblew999 project lists in its fnox.toml (profiles too) can be read. Readable/unreadable per project; values never shown. Pass a project folder name to check one."
 usage       = 'arg "[project]" help="Only check this project (folder name under joeblew999/)"'

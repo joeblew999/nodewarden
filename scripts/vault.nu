@@ -246,10 +246,20 @@ def --wrapped bwx [dir: string, session: string, ...args: string] {
   with-env {BITWARDENCLI_APPDATA_DIR: $dir, BW_SESSION: $session, BW_NOINTERACTION: "true"} { ^bw ...$args }
 }
 
-# Pipes input to bw; returns {stdout, stderr, exit_code}. stdout is never printed.
+# Pipes input to bw (creates and edits); returns {stdout, stderr, exit_code}.
+# stdout is never printed. NodeWarden allows 200 API requests a minute; when it
+# answers "Try again in N seconds" this waits that long and tries again.
 def --wrapped bwx-in [dir: string, session: string, ...args: string] {
   let input = $in
-  with-env {BITWARDENCLI_APPDATA_DIR: $dir, BW_SESSION: $session, BW_NOINTERACTION: "true"} { $input | ^bw ...$args | complete }
+  mut tries = 0
+  loop {
+    let r = (with-env {BITWARDENCLI_APPDATA_DIR: $dir, BW_SESSION: $session, BW_NOINTERACTION: "true"} { $input | ^bw ...$args | complete })
+    let wait = ($r.stderr | parse -r 'Try again in (?<s>\d+) seconds' | get -o 0.s)
+    if $r.exit_code == 0 or $wait == null or $tries >= 20 { return $r }
+    if $tries == 0 { print $"    … NodeWarden asks to slow down; waiting ($wait)s" }
+    $tries += 1
+    sleep ((($wait | into int) + 1) * 1sec)
+  }
 }
 
 # bw leaves out empty fields (no folder, no organization) on some items.
@@ -314,40 +324,121 @@ def login-item [name: string, value: string, folder_id: string] {
 
 # Values fnox kept in the macOS keychain (service "fnox"), read through fnox itself
 # so macOS doesn't ask about another program. Returns table item, value.
-def keychain-values [names: list<string>] {
-  if ($names | is-empty) { return [] }
-  let dir = (mktemp -d)
-  let secrets = ($names | reduce -f {} {|n, acc| $acc | upsert $n {provider: "kc", value: $n} })
-  {providers: {kc: {type: "keychain", service: (keychain-service)}}, secrets: $secrets} | to toml | save ($dir | path join "fnox.toml")
-  let found = ($names | each {|n|
-    let r = (do { cd $dir; ^fnox --no-daemon get $n } | complete)
-    if $r.exit_code == 0 { {item: $n, value: ($r.stdout | str replace -r '\n$' '')} } else { null }
-  } | compact)
-  rm -rf $dir
-  $found
+# Values kept in the macOS keychain. rows: {item, service, account}; returns {item, value}.
+def keychain-lookup [rows: list] {
+  if ($rows | is-empty) { return [] }
+  $rows | group-by service | transpose service grp | each {|g|
+    let dir = (mktemp -d)
+    let secrets = ($g.grp | reduce -f {} {|r, acc| $acc | upsert $r.item {provider: "kc", value: $r.account} })
+    {providers: {kc: {type: "keychain", service: $g.service}}, secrets: $secrets} | to toml | save ($dir | path join "fnox.toml")
+    let found = ($g.grp | each {|r|
+      let x = (do { cd $dir; ^fnox --no-daemon get $r.item } | complete)
+      if $x.exit_code == 0 and ($x.stdout | str trim | is-not-empty) { {item: $r.item, value: ($x.stdout | str replace -r '\n$' '')} } else { null }
+    } | compact)
+    rm -rf $dir
+    $found
+  } | flatten
 }
 
+def keychain-values [names: list<string>] {
+  keychain-lookup ($names | each {|n| {item: $n, service: (keychain-service), account: $n} })
+}
+
+# NodeWarden's items and folders for explaining failed reads, or null when locked.
+def nodewarden-index [] {
+  let s = (keychain-session)
+  if ($s | is-empty) or ((status-of (target-dir) $s).status != "unlocked") { return null }
+  bwx (target-dir) $s sync | ignore
+  {items: (items-of (target-dir) $s), folders: (bwx (target-dir) $s list folders | from json | where id != null | select id name)}
+}
+
+# Why one secret can't be read. Names, folders and item types only, never values.
+def why-unreadable [cfg: record, key: string, entry: any, nw: any] {
+  if not (is-record $entry) { return "its fnox.toml entry is not a { provider, value } table" }
+  let prov = ($entry.provider? | default ($cfg.default_provider? | default ""))
+  if $prov not-in ["shared" "project"] { return $"read through provider '($prov)', not NodeWarden" }
+  let folder = if $prov == "shared" { $SHARED } else { $cfg | get -o providers.project.folder | default "?" }
+  let ref = ($entry.value? | default "" | parse -r '^(?<item>[^/]*)(?:/(?<field>.+))?$' | get -o 0)
+  if $ref == null or ($ref.item | is-empty) { return "no item name (value) in its fnox.toml entry" }
+  let field = ($ref.field? | default "" | if ($in | is-empty) { "password" } else { $in })
+  if $nw == null { return "NodeWarden is locked: mise run vault:unlock" }
+  let named = ($nw.items | where name == $ref.item)
+  if ($named | is-empty) {
+    # Same secret saved under another name? Names that end in the key or the item name.
+    let tails = ([$key $ref.item] | uniq | where {|t| ($t | str length) >= 6 })
+    let alike = ($nw.items | where {|i| $tails | any {|t| ($i.name | str ends-with $t) or ($t | str ends-with $i.name) and ($i.name | str length) >= 6 } }
+      | each {|i| $"($i.name) \(($nw.folders | where id == $i.folderId | get -o 0.name | default 'no folder')\)" } | uniq | first 4)
+    let hint = if ($alike | is-empty) { "" } else { $"; similar names in NodeWarden: ($alike | str join ', ')" }
+    return $"no item ($ref.item) in NodeWarden: mise run vault:set ($ref.item)($hint)"
+  }
+  let fid = ($nw.folders | where name == $folder | get -o 0.id)
+  let here = ($named | where folderId == $fid)
+  if ($here | is-empty) {
+    let where_now = ($named | each {|i| $nw.folders | where id == $i.folderId | get -o 0.name | default "no folder" } | uniq | str join ", ")
+    return $"($ref.item) is in ($where_now), not in ($folder)"
+  }
+  if ($here | length) > 1 { return $"($here | length) items named ($ref.item) in ($folder); keep one" }
+  let i = $here.0
+  let custom = ($i.fields? | default [] | where {|f| ($f.value? | is-not-empty) } | get -o name | default [])
+  let value = match $field {
+    "password" => ($i | get -o login.password)
+    "username" => ($i | get -o login.username)
+    "totp" => ($i | get -o login.totp)
+    "notes" => ($i.notes? | default null)
+    "uri" | "url" => ($i | get -o login.uris.0.uri)
+    _ => ($i.fields? | default [] | where name == $field | get -o 0.value)
+  }
+  if ($value | is-empty) {
+    let kind = match ($i.type? | default 0) { 1 => "login", 2 => "secure note", 3 => "card", 4 => "identity", 5 => "SSH key", _ => "item" }
+    let has = ([]
+      | append (if ($i | get -o login.password | is-not-empty) { ["password"] } else { [] })
+      | append (if ($i | get -o login.username | is-not-empty) { ["username"] } else { [] })
+      | append (if ($i.notes? | is-not-empty) { ["notes"] } else { [] })
+      | append ($custom | each {|n| $"field '($n)'" }))
+    let has_text = if ($has | is-empty) { "nothing filled in" } else { $"it has: ($has | str join ', ')" }
+    # Items an older tool made as pointers to a macOS keychain entry (no value of their own).
+    let svc = ($i.fields? | default [] | where name == "fnox_service" | get -o 0.value)
+    let acct = ($i.fields? | default [] | where name == "fnox_account" | get -o 0.value)
+    let ptr = if ($svc | is-not-empty) { $"; it points at keychain service '($svc)', account '($acct)'" } else { "" }
+    return $"($ref.item) in ($folder) is a ($kind) with an empty ($field); ($has_text)($ptr)"
+  }
+  $"($ref.item) is in ($folder) with a ($field), yet fnox could not read it"
+}
+
+# Reads every secret each project lists, through fnox, exactly as the project would.
 def check-all [only: any] {
-  project-dirs | each {|d|
+  mut nw: any = null
+  mut loaded = false
+  mut out = []
+  for d in (project-dirs) {
     let repo = ($d | path basename)
-    if $only != null and $repo != $only { return null }
+    if $only != null and $repo != $only { continue }
     let cfg = (try { open ($d | path join "fnox.toml") } catch { {} })
-    let top = ($cfg | get -o secrets | default {} | columns | each {|k| {profile: null, key: $k} })
+    let top = ($cfg | get -o secrets | default {} | transpose key entry | each {|e| {profile: null, key: $e.key, entry: $e.entry} })
     let profs = ($cfg | get -o profiles | default {} | transpose name body | each {|p|
-      $p.body | get -o secrets | default {} | columns | each {|k| {profile: $p.name, key: $k} }
+      $p.body | get -o secrets | default {} | transpose key entry | each {|e| {profile: $p.name, key: $e.key, entry: $e.entry} }
     } | flatten)
     let all = ($top | append $profs)
-    let failed = ($all | where {|e|
+    let bad = ($all | where {|e|
       let r = (do { cd $d; if $e.profile == null { ^fnox get $e.key } else { ^fnox -P $e.profile get $e.key } } | complete)
       $r.exit_code != 0
-    } | each {|e| if $e.profile == null { $e.key } else { $"($e.profile)/($e.key)" } })
-    {repo: $repo, total: ($all | length), failed: $failed}
-  } | compact
+    })
+    if ($bad | is-not-empty) and not $loaded { $nw = (nodewarden-index); $loaded = true }
+    let idx = $nw
+    let failed = ($bad | each {|e| {
+      name: (if $e.profile == null { $e.key } else { $"($e.profile)/($e.key)" })
+      why: (why-unreadable $cfg $e.key $e.entry $idx)
+    } })
+    $out = ($out | append {repo: $repo, total: ($all | length), failed: $failed})
+  }
+  $out
 }
 
 def print-check [res: list] {
   for r in $res {
-    if ($r.failed | is-empty) { print $"  ✓ ($r.repo): all ($r.total) readable" } else { print $"  ✗ ($r.repo): cannot read ($r.failed | str join ', ')" }
+    if ($r.failed | is-empty) { print $"  ✓ ($r.repo): all ($r.total) readable"; continue }
+    print $"  ✗ ($r.repo): cannot read ($r.failed | get name | str join ', ')"
+    for f in $r.failed { print $"      ($f.name): ($f.why)" }
   }
 }
 
@@ -455,7 +546,30 @@ def "main setup" [] {
     if $r.exit_code != 0 { $failed = ($failed | append {name: $k.item, why: ($r.stderr | str trim | lines | first)}) } else { $created += 1 }
   }
   if ($from_kc | is-not-empty) { print $"  ✓ ($from_kc | length) more copied from the macOS keychain" }
-  let missing = ($absent | where item not-in ($from_kc | get -o item | default []))
+
+  # Items that exist but hold no value: an older tool left logins with an empty
+  # password and fields fnox_service / fnox_account pointing at the keychain.
+  let after = (items-of $dst_dir $dst)
+  let empty = ($plan | each {|r|
+    let hit = ($after | where name == $r.item and folderId == (folder-id $folders $r.folder))
+    if ($hit | length) == 1 and ($hit.0.type? == 1) and ($hit.0 | get -o login.password | is-empty) {
+      let f = ($hit.0.fields? | default [])
+      $r | insert si $hit.0
+         | insert service ($f | where name == "fnox_service" | get -o 0.value | default (keychain-service))
+         | insert account ($f | where name == "fnox_account" | get -o 0.value | default $r.item)
+    } else { null }
+  } | compact)
+  let filled = (keychain-lookup ($empty | select -o item service account))
+  for k in $filled {
+    let si = ($empty | where item == $k.item | get 0.si)
+    let r = ($si | upsert login ($si.login | upsert password $k.value) | to json -r | encode base64 | bwx-in $dst_dir $dst edit item $si.id)
+    if $r.exit_code != 0 { $failed = ($failed | append {name: $k.item, why: ($r.stderr | str trim | lines | first)}) }
+  }
+  if ($filled | is-not-empty) { print $"  ✓ ($filled | length) empty items filled in from the macOS keychain" }
+
+  # Not copied because the copy failed is reported as failed, not as missing.
+  let missing = ($absent | where item not-in ($from_kc | get -o item | default []) | where item not-in ($personal | get -o name | default [])
+    | append ($empty | where item not-in ($filled | get -o item | default []) | reject si service account))
 
   print "── 4/6 Switch every project to NodeWarden"
   let stamp = (date now | format date "%Y-%m-%d-%H%M%S")
@@ -555,6 +669,32 @@ def "main set" [name: string, --folder: string] {
   if $r.exit_code != 0 { error make {msg: $"($name) not stored: ($r.stderr | str trim)"} }
   do -i { ^fnox daemon clear } | complete | ignore
   print $"  ✓ ($name) stored in NodeWarden \"($folder)\""
+}
+
+# Gives an item a new name (a secret saved under an older name than the one a
+# project now asks for) and moves it into the folder the projects expect.
+# Values are never read out or printed. Undo: rename it back.
+def "main rename" [old: string, new: string] {
+  let s = (session-or-fail)
+  let dir = (target-dir)
+  bwx $dir $s sync | ignore
+  let items = (items-of $dir $s)
+  let hits = ($items | where name == $old)
+  if ($hits | length) != 1 { error make {msg: $"expected exactly one item named ($old) in NodeWarden, found ($hits | length)"} }
+  let taken = ($items | where name == $new)
+  if ($taken | is-not-empty) {
+    let empty = (($taken | length) == 1) and ($taken.0.type? == 1) and ($taken.0 | get -o login.password | is-empty)
+    if not $empty { error make {msg: $"an item named ($new) already exists with a value; nothing changed"} }
+    # an empty placeholder under the new name: remove it so the real one takes its place
+    let d = (bwx-in $dir $s delete item $taken.0.id)
+    if $d.exit_code != 0 { error make {msg: $"could not remove the empty ($new) placeholder: ($d.stderr | str trim)"} }
+  }
+  let folder = (folder-of (make-plan) $new)
+  let fid = if $folder == null { $hits.0.folderId } else { folder-id (ensure-folders $dir $s [$folder]) $folder }
+  let r = ($hits.0 | upsert name $new | upsert folderId $fid | to json -r | encode base64 | bwx-in $dir $s edit item $hits.0.id)
+  if $r.exit_code != 0 { error make {msg: $"($old) not renamed: ($r.stderr | str trim)"} }
+  do -i { ^fnox daemon clear } | complete | ignore
+  print $"  ✓ ($old) → ($new)(if $folder == null { '' } else { $' in \"($folder)\"' })"
 }
 
 def "main check" [project?: string] {

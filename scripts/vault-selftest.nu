@@ -84,7 +84,7 @@ def main [] {
 
   # ── fixture: an old-style fnox setup reading from fnox-secrets
   $"[providers.keychain]\ntype = \"keychain\"\nservice = \"($KC)\"\n\n[secrets]\nBW_SESSION = { provider = \"keychain\", value = \"BW_SESSION\" }\n\n[providers.bitwarden]\ntype = \"bitwarden\"\nfolder = \"fnox-secrets\"   # old\n\n[daemon]\nenabled = false\n" | save ($cfg | path join "config.toml")
-  "# proj-a test\n[providers.bitwarden]\ntype = \"bitwarden\"\nfolder = \"fnox-secrets\"\n\n[secrets]\nA_ONLY = { provider = \"bitwarden\", value = \"A_ONLY\" }\nSHARED_X = { provider = \"bitwarden\", value = \"SHARED_X\" }\nKC_ONLY = { provider = \"keychain\", value = \"KC_ONLY\" }\n" | save ($root | path join "proj-a/fnox.toml")
+  "# proj-a test\n[providers.bitwarden]\ntype = \"bitwarden\"\nfolder = \"fnox-secrets\"\n\n[secrets]\nA_ONLY = { provider = \"bitwarden\", value = \"A_ONLY\" }\nSHARED_X = { provider = \"bitwarden\", value = \"SHARED_X\" }\nKC_ONLY = { provider = \"keychain\", value = \"KC_ONLY\" }\nKC_PTR = { provider = \"bitwarden\", value = \"KC_PTR\" }\nRENAMED = { provider = \"bitwarden\", value = \"NEW_NAME\" }\n" | save ($root | path join "proj-a/fnox.toml")
   "[secrets]\nSHARED_X = { provider = \"bitwarden\", value = \"SHARED_X\" }\nREMY_KEY = { provider = \"bitwarden\", value = \"REMY_SECRET\" }\n\n# the profile's own comment\n[profiles.prof.secrets]\nP_SECRET = { provider = \"bitwarden\", value = \"P_SECRET\" }\n" | save ($root | path join "remy-test/fnox.toml")
   "[secrets]\nSHARED_X = { provider = \"bitwarden\", value = \"SHARED_X\" }\nB_BAD = { keychain = \"MISSING_ONE\" }\n" | save ($root | path join "proj-b/fnox.toml")
 
@@ -94,6 +94,8 @@ def main [] {
 
   # keychain-only secret (test service)
   with-env $env_test { do { cd $base; "kc-value" | ^fnox set --global -p keychain KC_ONLY } | complete | ignore }
+  # the value behind an empty "pointer" item (account name differs from the item name)
+  with-env $env_test { do { cd $base; "kc-ptr-value" | ^fnox set --global -p keychain KC_PTR_ACCT } | complete | ignore }
 
   # ── seed the "old vault" (server 8787)
   print "seeding the stand-in old vault…"
@@ -101,12 +103,16 @@ def main [] {
   wipe $src_dir $ss
   let old = (mk $src_dir $ss folder {name: "fnox-secrets"}).id
   let web = (mk $src_dir $ss folder {name: "Websites"}).id
-  for kv in [[A_ONLY a-only-value] [SHARED_X shared-x-value] [REMY_SECRET remy-value] [P_SECRET profile-value] [OLD_UNUSED old-value] [BW_SESSION stale-session]] {
+  for kv in [[A_ONLY a-only-value] [SHARED_X shared-x-value] [REMY_SECRET remy-value] [P_SECRET profile-value] [OLD_UNUSED old-value] [OLD_NAME renamed-value] [BW_SESSION stale-session]] {
     mk $src_dir $ss item (item $kv.0 $kv.1 $old) | ignore
   }
   mk $src_dir $ss item {type: 1, name: "example.com", notes: "web notes", favorite: true, reprompt: 0, folderId: $web,
     fields: [{name: "pin", value: "1234", type: 1}],
     login: {username: "u@example.com", password: "pw-web", totp: "JBSWY3DPEHPK3PXP", uris: [{match: null, uri: "https://example.com/login"}]}} | ignore
+  # an older tool's placeholder: empty password, fields pointing at the keychain
+  mk $src_dir $ss item {type: 1, name: "KC_PTR", notes: "kept in the keychain", favorite: false, reprompt: 0, folderId: $old,
+    fields: [{name: "fnox_service", value: $KC, type: 0} {name: "fnox_account", value: "KC_PTR_ACCT", type: 0}],
+    login: {username: "KC_PTR", password: null, totp: null, uris: []}} | ignore
   mk $src_dir $ss item {type: 2, name: "Loose note", notes: "note body", favorite: false, reprompt: 0, folderId: null, fields: [], secureNote: {type: 0}} | ignore
   let ds0 = (login $dst_dir $DST_URL)
   wipe $dst_dir $ds0
@@ -129,7 +135,7 @@ def main [] {
   def fid [folders: list, n: string] { $folders | where name == $n | get -o 0.id }
   let expect = [
     [name folder password];
-    [A_ONLY "Projects/proj-a" a-only-value] [KC_ONLY "Projects/proj-a" kc-value] [SHARED_X Shared shared-x-value]
+    [A_ONLY "Projects/proj-a" a-only-value] [KC_ONLY "Projects/proj-a" kc-value] [KC_PTR "Projects/proj-a" kc-ptr-value] [SHARED_X Shared shared-x-value]
     [REMY_SECRET "Remy Sport/Dev" remy-value] [P_SECRET "Remy Sport/Dev" profile-value] [OLD_UNUSED Unused old-value]
   ]
   for e in $expect {
@@ -149,7 +155,7 @@ def main [] {
     with-env $env_test { do { cd $dir; if $profile == "" { ^fnox get $key } else { ^fnox -P $profile get $key } } | complete }
   }
   let t = ($env_test | merge {VAULT_TARGET_SESSION: $ds})
-  for r in [[proj-a A_ONLY "" a-only-value] [proj-a KC_ONLY "" kc-value] [proj-a SHARED_X "" shared-x-value] [remy-test REMY_KEY "" remy-value] [remy-test P_SECRET prof profile-value]] {
+  for r in [[proj-a A_ONLY "" a-only-value] [proj-a KC_ONLY "" kc-value] [proj-a KC_PTR "" kc-ptr-value] [proj-a SHARED_X "" shared-x-value] [remy-test REMY_KEY "" remy-value] [remy-test P_SECRET prof profile-value]] {
     let got = (reads $t ($root | path join $r.0) $r.1 $r.2)
     if $got.exit_code != 0 or ($got.stdout | str trim) != $r.3 { $fails = ($fails | append $"fnox in ($r.0) cannot read ($r.1) from NodeWarden") }
   }
@@ -163,6 +169,12 @@ def main [] {
   with-env ($t | merge {VAULT_VALUE: "missing-value"}) { do { cd $base; ^nu $vault set MISSING_ONE } | complete | ignore }
   let got = (reads $t ($root | path join "proj-b") B_BAD "")
   if $got.exit_code != 0 or ($got.stdout | str trim) != "missing-value" { $fails = ($fails | append "vault:set MISSING_ONE did not make proj-b readable") }
+
+  # a secret saved under an older name: vault:rename puts it where proj-a looks
+  if (reads $t ($root | path join "proj-a") RENAMED "").exit_code == 0 { $fails = ($fails | append "RENAMED should be unreadable before vault:rename") }
+  let rn = (with-env $t { do { cd $base; ^nu $vault rename OLD_NAME NEW_NAME } | complete })
+  let got = (reads $t ($root | path join "proj-a") RENAMED "")
+  if $rn.exit_code != 0 or $got.exit_code != 0 or ($got.stdout | str trim) != "renamed-value" { $fails = ($fails | append "vault:rename OLD_NAME NEW_NAME did not make proj-a's RENAMED readable") }
 
   # daily use: lock, unlock at the prompt (master password only), read again
   with-env $t { do { cd $base; ^nu $vault lock } | complete | ignore }
@@ -186,11 +198,11 @@ def main [] {
 
   # ── clean up the test world
   for d in [$src_dir $dst_dir] { with-env {BITWARDENCLI_APPDATA_DIR: $d, NODE_TLS_REJECT_UNAUTHORIZED: "0"} { ^bw logout | complete | ignore } }
-  for a in [BW_SESSION KC_ONLY] { do -i { ^security delete-generic-password -s $KC -a $a } | complete | ignore }
+  for a in [BW_SESSION KC_ONLY KC_PTR_ACCT] { do -i { ^security delete-generic-password -s $KC -a $a } | complete | ignore }
   rm -rf $base
 
   print ""
-  if ($fails | is-empty) { print "✓ self-test passed: copy, folders, website login, note, keychain secret, switch-over, profiles, vault:set and re-run all work" } else {
+  if ($fails | is-empty) { print "✓ self-test passed: copy, folders, website login, note, keychain secret, keychain placeholder, switch-over, profiles, vault:set, vault:rename, lock/unlock and re-run all work" } else {
     for f in $fails { print $"✗ ($f)" }
     exit 1
   }

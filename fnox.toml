@@ -9,21 +9,28 @@
 # This file is the manifest of what the repo *needs* — fnox tasks in
 # mise.toml inject them as env vars at deploy/dev time via `fnox exec`.
 
+
 [providers.keychain]
 type = "keychain"
 service = "fnox"
 
+[providers.project]
+# This project's own secrets: the "Projects/nodewarden" folder in NodeWarden.
+type    = "bitwarden"
+profile = "NodeWarden"
+folder  = "Projects/nodewarden"
+
 [secrets]
 # Cloudflare deploy credentials (shared across every CF Workers repo).
-CLOUDFLARE_API_TOKEN     = { provider = "keychain", value = "CLOUDFLARE_API_TOKEN" }
-CLOUDFLARE_ACCOUNT_ID    = { provider = "keychain", value = "CLOUDFLARE_ACCOUNT_ID" }
+CLOUDFLARE_API_TOKEN     = { provider = "shared", value = "CLOUDFLARE_API_TOKEN" }
+CLOUDFLARE_ACCOUNT_ID    = { provider = "shared", value = "CLOUDFLARE_ACCOUNT_ID" }
 
 # nodewarden-specific JWT signing secret. Generated + stored by:
 #   mise run jwt:set
 # Same task pushes it to the Worker as wrangler secret JWT_SECRET.
-NODEWARDEN_JWT_SECRET    = { provider = "keychain", value = "NODEWARDEN_JWT_SECRET" }
+NODEWARDEN_JWT_SECRET    = { provider = "project", value = "NODEWARDEN_JWT_SECRET" }
 
 # Bitwarden CLI credentials (used by bw:bootstrap to wire the CLI to NodeWarden).
-BW_CLIENTID              = { provider = "keychain", value = "BW_CLIENTID" }
-BW_CLIENTSECRET          = { provider = "keychain", value = "BW_CLIENTSECRET" }
+BW_CLIENTID              = { provider = "shared", value = "BW_CLIENTID" }
+BW_CLIENTSECRET          = { provider = "shared", value = "BW_CLIENTSECRET" }
 BW_SESSION               = { provider = "keychain", value = "BW_SESSION" }
