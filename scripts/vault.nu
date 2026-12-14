@@ -227,6 +227,26 @@ def rewrite-global [text: string] {
   ($out | str join "\n") + "\n"
 }
 
+# The global fnox config a Mac needs to read from NodeWarden: never ask to
+# unlock, the vault session in the keychain, the Shared folder, and the daemon
+# that keeps resolved values between commands. Keeps whatever else is there.
+def ensure-global [text: string] {
+  mut t = (rewrite-global $text)
+  if not ($t =~ '(?m)^\s*\[providers\.keychain\]') {
+    let service = ($env.VAULT_KEYCHAIN_SERVICE? | default "fnox")   # the self-test uses its own
+    $t = $t + $"\n[providers.keychain]\ntype = \"keychain\"\nservice = \"($service)\"\n"
+  }
+  if not ($t =~ '(?m)^\s*BW_SESSION\s*=') {
+    let line = 'BW_SESSION = { provider = "keychain", value = "BW_SESSION" }'
+    $t = (if ($t =~ '(?m)^\s*\[secrets\]') { $t | str replace -r '(?m)^(\s*\[secrets\]\s*)$' $"$1\n($line)" } else { $t + $"\n# Only the vault session is global: each project lists its own secrets.\n[secrets]\n($line)\n" })
+  }
+  if not ($t =~ '(?m)^\s*\[daemon\]') {
+    let on = ($env.VAULT_FNOX_DAEMON? | default "true")   # the self-test turns it off: the daemon is shared Mac-wide
+    $t = $t + $"\n# Bitwarden reads take seconds each; the daemon keeps resolved values in memory between commands.\n# After rotating a secret: mise run vault:lock, then vault:unlock\n[daemon]\nenabled = ($on)\nshare_across_commands = true\nsocket_scope = \"user\"\nidle_timeout = \"8h\"\n"
+  }
+  $t
+}
+
 # Every file the switch to NodeWarden changes: {path, old, new}.
 def planned-changes [plan: list] {
   let gpath = (global-config)
@@ -646,7 +666,18 @@ def "main setup" [] {
 
 # Unlock NodeWarden for the command line and fnox (session kept in the keychain).
 def "main unlock" [] {
-  if not (switched) { error make {msg: "Projects still read from bitwarden.com. Run mise run vault:setup first: it unlocks NodeWarden as part of the move."} }
+  # First time on this Mac (or its fnox config still points at bitwarden.com):
+  # set up the global fnox config to read from NodeWarden. Project fnox.toml
+  # files come with each repo.
+  let g = (global-config)
+  let before = (if ($g | path exists) { open --raw $g } else { "" })
+  let after = (ensure-global $before)
+  if $after != $before {
+    mkdir ($g | path dirname)
+    if $before != "" { $before | save -f $"($g).backup-(date now | format date '%Y-%m-%d-%H%M%S')" }
+    $after | save -f $g
+    print $"  ✓ fnox on this Mac reads from NodeWarden \((short $g)(if $before != '' { ', old one backed up' } else { '' })\)"
+  }
   let s = (preset-session (target-dir) "NodeWarden" ($env.VAULT_TARGET_SESSION? | default ""))
   $s | ^fnox set --global -p keychain BW_SESSION | ignore
   do -i { ^fnox daemon clear } | complete | ignore

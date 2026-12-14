@@ -31,7 +31,7 @@ def host [] {
   let u = ($env.NODEWARDEN_URL? | default "")
   let p = (try { $u | url parse } catch { null })
   if $p == null or $p.scheme != "https" or ($p.host | str ends-with ".workers.dev") or ($p.path not-in ["" "/"]) {
-    fail $"NODEWARDEN_URL must be https://<a host on your own Cloudflare domain> \(in mise.local.toml\); it is '($u)'"
+    fail $"NODEWARDEN_URL must be https://<a host on your own Cloudflare domain> \(mise.local.toml; mise run setup writes it\); it is '($u)'"
   }
   $p.host
 }

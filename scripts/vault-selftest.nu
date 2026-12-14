@@ -74,10 +74,10 @@ def test-api-key [url: string] {
 
 # Runs `nu vault.nu <cmd>` at a real terminal prompt and types the answers, the
 # way a person does (prompts must be visible for this to work).
-def at-prompt [env_run: record, base: string, vault: string, cmd: string, answers: list] {
+def at-prompt [env_run: record, base: string, vault: string, cmd: string, answers: list, --script: string = "vault-session.sh"] {
   let exp = ($base | path join "drive.exp")
   let lines = ($answers | enumerate | each {|a| $"expect -ex \"($a.item.0)\" { sleep 0.5; send \"$env\(SELFTEST_A($a.index)\)\\r\" } timeout { puts \"\\nTIMEOUT waiting for ($a.item.0)\"; exit 9 }" })
-  (["set timeout 60" $"log_file -noappend ($env.FILE_PWD | path dirname | path join '.wrangler/selftest/prompt-transcript.log')" $"spawn sh ($vault | path dirname | path join 'vault-session.sh') ($cmd)"] | append $lines | append ["expect eof" "catch wait result" "exit [lindex $result 3]"]) | str join "\n" | save -f $exp
+  (["set timeout 60" $"log_file -noappend ($env.FILE_PWD | path dirname | path join '.wrangler/selftest/prompt-transcript.log')" $"spawn sh ($vault | path dirname | path join $script) ($cmd)"] | append $lines | append ["expect eof" "catch wait result" "exit [lindex $result 3]"]) | str join "\n" | save -f $exp
   let typed = ($answers | enumerate | reduce -f {} {|a, acc| $acc | insert $"SELFTEST_A($a.index)" $a.item.1 })
   with-env ($env_run | merge $typed) { do { cd $base; ^expect $exp } | complete }
 }
@@ -90,7 +90,17 @@ def in-terminal [env_run: record, base: string, cmdline: string] {
   with-env $env_run { do { cd $base; ^expect $exp } | complete }
 }
 
+# This Mac's real NodeWarden state (keychain session entry, command-line data),
+# as timestamps only: the self-test must leave both exactly as they were.
+def real-state [] {
+  let kc = (do { ^security find-generic-password -s fnox -a BW_SESSION } | complete | get stdout
+    | parse --regex '"mdat"<timedate>=(?<t>\S+)' | get -o 0.t)
+  let data = ($env.HOME | path join "Library/Application Support/Bitwarden CLI NodeWarden/data.json")
+  {keychain: $kc, bw: (if ($data | path exists) { ls -l $data | get 0.modified } else { null })}
+}
+
 def main [] {
+  let real_before = (real-state)
   let vault = ($env.FILE_PWD | path join "vault.nu")
   let base = (mktemp -d)
   let src_dir = ($base | path join "bw-src")
@@ -238,6 +248,24 @@ def main [] {
     }
   }
 
+  # A fresh Mac: no fnox config, command line never signed in. `mise run setup`
+  # (the real script) connects it: API key, master password, then every project reads.
+  let fresh = (mktemp -d)
+  let fresh_env = ($env_test | reject BW_NOINTERACTION | merge {FNOX_CONFIG_DIR: ($fresh | path join "fnox"),
+    NODEWARDEN_BW_DIR: ($fresh | path join "bw"), BITWARDENCLI_APPDATA_DIR: ($fresh | path join "bw"),
+    VAULT_KEYCHAIN_SERVICE: $"($KC)-fresh", VAULT_FNOX_DAEMON: "false"})
+  let app_q = (if ("/Applications/Bitwarden.app" | path exists) { [] } else { [["Install it?" "n"]] })
+  let su = (at-prompt $fresh_env $base $vault "" ([["client_id:" $key.client_id] ["client_secret:" $key.client_secret] ["Master password:" $PW]] | append $app_q) --script setup.sh)
+  let fcfg = (open --raw ($fresh | path join "fnox/config.toml"))
+  let fs = (with-env $fresh_env { do { cd $base; ^fnox get BW_SESSION } | complete | get stdout | str trim })
+  let fg = (reads ($fresh_env | merge {VAULT_TARGET_SESSION: $fs}) ($root | path join "proj-a") A_ONLY "")
+  if $su.exit_code != 0 or not ($su.stdout =~ 'This Mac is set up') { $fails = ($fails | append $"mise run setup on a fresh Mac failed \(exit ($su.exit_code)\): see .wrangler/selftest/prompt-transcript.log") }
+  if not ($fcfg =~ '\[providers\.shared\]') or not ($fcfg =~ 'prompt_auth = false') or not ($fcfg =~ $'service = "($KC)-fresh"') { $fails = ($fails | append "setup on a fresh Mac did not write a complete fnox config") }
+  if $fg.exit_code != 0 or ($fg.stdout | str trim) != "a-only-value" { $fails = ($fails | append $"after setup on a fresh Mac, proj-a cannot read A_ONLY: ($fg.stderr | lines | where {|l| $l !~ 'NODE_TLS|trace-warnings' } | last 4 | str join ' / ')") }
+  with-env {BITWARDENCLI_APPDATA_DIR: ($fresh | path join "bw"), NODE_TLS_REJECT_UNAUTHORIZED: "0"} { ^bw logout | complete | ignore }
+  do -i { ^security delete-generic-password -s $"($KC)-fresh" -a BW_SESSION } | complete | ignore
+  rm -rf $fresh
+
   # signing in again ended the earlier session: use the current one from here on
   let ds = (with-env $env_test { do { cd $base; ^fnox get BW_SESSION } | complete | get stdout | str trim })
   let t = ($env_test | merge {VAULT_TARGET_SESSION: $ds})
@@ -261,7 +289,10 @@ def main [] {
   rm -rf $base
 
   print ""
-  if ($fails | is-empty) { print "✓ self-test passed: copy, folders, website login, note, keychain secret, keychain placeholder, partial-name check, switch-over, profiles, vault:set, vault:rename, lock/unlock, signing in again, moving address and re-run all work" } else {
+  if (real-state) != $real_before {
+    $fails = ($fails | append "this Mac's real NodeWarden session or command-line data changed during the self-test (unless you ran vault:unlock meanwhile, the test leaked out of its sandbox)")
+  }
+  if ($fails | is-empty) { print "✓ self-test passed: copy, folders, website login, note, keychain secret, keychain placeholder, partial-name check, switch-over, profiles, vault:set, vault:rename, lock/unlock, signing in again, moving address, setting up a fresh Mac and re-run all work" } else {
     for f in $fails { print $"✗ ($f)" }
     exit 1
   }

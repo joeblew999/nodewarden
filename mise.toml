@@ -21,15 +21,22 @@ idiomatic_version_file_enable_tools = ["node"]
 
 [env]
 _.path         = ["{{config_root}}/node_modules/.bin"]
-# Where NodeWarden answers: a host on your own Cloudflare domain. Set in
-# mise.local.toml (git ignores it), so the address stays out of this public repo.
-NODEWARDEN_URL = { required = "Set NODEWARDEN_URL = \"https://<host>\" under [env] in mise.local.toml (this checkout only; git ignores it)." }
+# NODEWARDEN_URL, where NodeWarden answers (a host on your own Cloudflare
+# domain), is in mise.local.toml: git ignores it, so the address stays out of
+# this public repo. `mise run setup` writes it on a new Mac.
 # The old workers.dev address. deploy keeps it off; verify checks it stays off.
 NODEWARDEN_WORKERS_DEV = "https://nodewarden.gedw99.workers.dev"
 NODEWARDEN_DB  = "nodewarden-db"
 # Bitwarden CLI data for the NodeWarden account, kept apart from any other
 # Bitwarden login on this Mac. fnox uses the same place (profile "NodeWarden").
 NODEWARDEN_BW_DIR = "{{env.HOME}}/Library/Application Support/Bitwarden CLI NodeWarden"
+
+# ── This Mac ─────────────────────────────────────────────────────────────────
+
+[tasks.setup]
+description = "Set up this Mac for NodeWarden; safe to re-run. Installs the tools (bw, fnox, nushell, node, npm packages), saves NodeWarden's address in mise.local.toml (asks the first time), connects the command line and every project's fnox to NodeWarden (asks your API key the first time, and your master password), signs wrangler in to Cloudflare, checks every project can read its secrets, then checks the Bitwarden apps and lists what only you can click."
+raw         = true
+run         = "sh scripts/setup.sh"
 
 # ── Local ────────────────────────────────────────────────────────────────────
 
@@ -87,9 +94,9 @@ description  = "Deploy this checkout to production at NODEWARDEN_URL (a route on
 depends      = ["test", "db:snapshot"]
 confirm      = "Deploy this checkout to production?"
 run          = '''
-host=$(printf '%s' "$NODEWARDEN_URL" | sed -E 's#^https://([^/:]+)/?$#\1#')
+host=$(printf '%s' "${NODEWARDEN_URL:-}" | sed -E 's#^https://([^/:]+)/?$#\1#')
 case "$host" in
-  ""|*/*|*:*|*.workers.dev) echo "  ✗ NODEWARDEN_URL must be https://<host on your own Cloudflare domain> (in mise.local.toml); it is '$NODEWARDEN_URL'" >&2; exit 1 ;;
+  ""|*/*|*:*|*.workers.dev) echo "  ✗ NODEWARDEN_URL must be https://<host on your own Cloudflare domain> (mise.local.toml; mise run setup writes it); it is '${NODEWARDEN_URL:-}'" >&2; exit 1 ;;
 esac
 # ask the domain's own nameserver, so a stale "no such name" in a DNS cache can't fool this
 ns=$(dig +short NS "${host#*.}" | head -1)
@@ -125,7 +132,8 @@ depends     = ["secrets:check"]
 shell       = "nu -c"
 quiet       = true
 run         = '''
-let url = $env.NODEWARDEN_URL
+let url = ($env.NODEWARDEN_URL? | default "")
+if $url == "" { print -e "  ✗ NodeWarden's address isn't set on this Mac: mise run setup"; exit 1 }
 def code [u: string] { do { ^curl -s -o /dev/null -w "%{http_code}" --max-time 15 $u } | complete | get stdout }
 mut bad = 0
 # a new address can take a minute to answer everywhere: give it two
@@ -326,6 +334,7 @@ description = "Open a separate Chrome profile \"Remy Sport\" (created the first 
 shell       = "nu -c"
 quiet       = true
 run         = '''
+if ($env.NODEWARDEN_URL? | default "") == "" { print -e "  ✗ NodeWarden's address isn't set on this Mac: mise run setup"; exit 1 }
 let chrome = ($env.HOME | path join "Library/Application Support/Google/Chrome")
 let dir = ($chrome | path join "Remy Sport")
 if not ($dir | path exists) {

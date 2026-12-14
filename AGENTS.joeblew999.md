@@ -9,6 +9,9 @@ Build, test, deploy, database, secrets, Cloudflare and Bitwarden CLI work goes
 through `mise run <task>`. Never call `wrangler`, `npm`, `npx`, `node`, `bw`,
 `fnox` or `nu` directly, and never use the Cloudflare MCP tools on this project.
 `mise tasks` lists the tasks; each description says what it touches.
+A new Mac starts with `mise run setup` (tools, NodeWarden's address in
+`mise.local.toml`, the command line and fnox connected to NodeWarden,
+wrangler's Cloudflare login, a check of every project, the Bitwarden apps).
 Claude Code enforces this with deny rules in `.claude/settings.json`.
 
 Tasks that change production (`deploy`, `deploy:rollback`, `db:restore`,

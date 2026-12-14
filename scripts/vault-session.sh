@@ -16,7 +16,6 @@ cmd="${1:?usage: vault-session.sh setup|unlock}"
 here=$(cd "$(dirname "$0")" && pwd)
 dst_dir="$NODEWARDEN_BW_DIR"
 src_dir="${VAULT_SOURCE_DIR:-$HOME/Library/Application Support/Bitwarden CLI}"
-config="${FNOX_CONFIG_DIR:-$HOME/.config/fnox}/config.toml"
 mkdir -p "$dst_dir"
 
 # bw status fields, without jq: status (unauthenticated|locked|unlocked), serverUrl
@@ -39,8 +38,8 @@ sign_out() {
   VAULT_TARGET_SESSION=""
 }
 
-if [ "$cmd" = unlock ] && ! grep -q '^\[providers\.shared\]' "$config" 2>/dev/null; then
-  echo "  ✗ Projects still read from bitwarden.com. Run mise run vault:setup first (it unlocks NodeWarden as part of the move)." >&2
+if [ -z "${NODEWARDEN_URL:-}" ]; then
+  echo "  ✗ NodeWarden's address isn't set on this Mac: mise run setup" >&2
   exit 1
 fi
 
