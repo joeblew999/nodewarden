@@ -1,87 +1,236 @@
-# Repository-local tooling. Shared workflows are retired; see MISE-RETIREMENT.md.
+# NodeWarden fork: every build, test, deploy and operations step is a task
+# here, run with `mise run <task>`. `mise tasks` lists them.
+#
+# Tasks that change production (deploy, deploy:rollback, db:restore,
+# secrets:rotate-jwt) ask "are you sure?" first. Without a terminal they
+# refuse to run unless given --yes, so a person always says yes to them.
+#
+# wrangler is the version pinned in package-lock.json (node_modules/.bin is
+# on PATH below), and it uses its own Cloudflare login (mise run cf:login).
 
 [settings]
-# Node comes from upstream's .node-version (what upstream builds/tests on),
-# so it tracks upstream automatically on every sync.
+# Node comes from upstream's .node-version, so it follows upstream on every sync.
 idiomatic_version_file_enable_tools = ["node"]
 
 [tools]
-"npm:wrangler" = "latest"
-"npm:@bitwarden/cli"     = "latest"   # Bitwarden client
-"fnox" = "latest"
+"npm:@bitwarden/cli"     = "latest"
+"fnox"                   = "latest"
 "github:nushell/nushell" = "latest"
 
 [env]
-DEFAULT_ENV    = "production"
-FNOX_SYNC_KEYS = ""        # nothing to sync to GHA — Worker secret managed via wrangler
+_.path         = ["{{config_root}}/node_modules/.bin"]
+NODEWARDEN_URL = "https://nodewarden.gedw99.workers.dev"
+NODEWARDEN_DB  = "nodewarden-db"
 
-# Repository-local tasks.
+# ── Local ────────────────────────────────────────────────────────────────────
 
-[tasks."1-install"]
-description = "Install npm deps (first time)."
-run         = "npm install"
+[tasks.install]
+description = "Install npm dependencies exactly as pinned in package-lock.json (npm ci). Skipped when package.json and the lockfile haven't changed."
+run         = "npm ci --no-audit --no-fund"
+sources     = ["package.json", "package-lock.json"]
+outputs     = ["node_modules/.package-lock.json"]
 
-[tasks."6-build"]
-description = "Build the Vite SPA web vault (dist/)."
-depends     = ["1-install"]
+[tasks.build]
+description = "Build the web vault into dist/."
+depends     = ["install"]
 run         = "npm run build"
 
-[tasks."10b-redeploy"]
-description = "Re-deploy without rebuilding (fast iteration after wrangler.toml/secret changes)."
-run         = "wrangler deploy"
+[tasks.test]
+description = "Run every test:* suite in package.json. A suite whose test file is missing from the repo (an upstream packaging slip) is reported as skipped; any real failure fails the task."
+depends     = ["install"]
+shell       = "nu -c"
+quiet       = true
+run         = '''
+let suites = (open package.json | get scripts | transpose name cmd | where name starts-with "test:")
+mut failed = []
+for s in $suites {
+  let files = ($s.cmd | parse --regex '(scripts/[^\s]+\.test\.[a-z]+)' | get capture0)
+  let missing = ($files | where {|f| not ($f | path exists) })
+  if ($missing | is-not-empty) {
+    print $"  – ($s.name): skipped, test file missing: ($missing | str join ', ')"
+    continue
+  }
+  let r = (^npm run --silent $s.name | complete)
+  if $r.exit_code == 0 {
+    print $"  ✓ ($s.name)"
+  } else {
+    print $r.stdout $r.stderr
+    print $"  ✗ ($s.name)"
+    $failed = ($failed | append $s.name)
+  }
+}
+if ($failed | is-not-empty) {
+  print -e $"✗ failed: ($failed | str join ', ')"
+  exit 1
+}
+'''
 
-[tasks."dev"]
-description = "Run nodewarden locally (wrangler dev with R2 mode)."
+[tasks.dev]
+description = "Run NodeWarden locally with wrangler dev (local D1 and R2; production is not touched)."
+depends     = ["install"]
+raw         = true
 run         = "npm run dev"
 
-[tasks."tail"]
-description = "Follow live worker logs."
+# ── Production ───────────────────────────────────────────────────────────────
+
+[tasks.deploy]
+description  = "Deploy this checkout to production. Runs the tests and records a database restore point first, asks for confirmation, deploys (wrangler builds dist/), then runs verify."
+depends      = ["test", "db:snapshot"]
+confirm      = "Deploy this checkout to production?"
+run          = "wrangler deploy"
+depends_post = ["verify"]
+
+[tasks."deploy:status"]
+description = "Show which Worker version is live in production. Read-only."
+depends     = ["install"]
+run         = "wrangler deployments status"
+
+[tasks."deploy:versions"]
+description = "List recent Worker versions, with the ids deploy:rollback takes. Read-only."
+depends     = ["install"]
+run         = "wrangler versions list"
+
+[tasks."deploy:rollback"]
+description = "Put an earlier Worker version back into production. Code only: the database is untouched (see db:restore). With no id, rolls back to the previous version. Ids: mise run deploy:versions."
+usage       = 'arg "[version_id]" help="Worker version id from deploy:versions"'
+depends     = ["install"]
+confirm     = "Roll production back to an earlier Worker version?"
+raw         = true
+run         = 'wrangler rollback ${usage_version_id:-}'
+
+[tasks.verify]
+description = "Check production: /alive and /api/config answer 200, the live web vault is the same build as dist/ in this checkout, and JWT_SECRET is set. Read-only."
+depends     = ["secrets:check"]
+shell       = "nu -c"
+quiet       = true
+run         = '''
+let url = $env.NODEWARDEN_URL
+mut bad = 0
+for p in ["/alive" "/api/config"] {
+  let code = (^curl -sS -o /dev/null -w "%{http_code}" $"($url)($p)")
+  if $code == "200" { print $"  ✓ ($p) → 200" } else { print -e $"  ✗ ($p) → HTTP ($code)"; $bad += 1 }
+}
+let version = (open --raw shared/app-version.ts | parse --regex "'([^']+)'" | get 0.capture0)
+let bundle_re = 'src="/(assets/index-[^"]+\.js)"'
+let live = (^curl -sS $"($url)/" | parse --regex $bundle_re | get -o 0.capture0)
+if not ("dist/index.html" | path exists) {
+  print $"  – no local build to compare with \(mise run build\); live bundle is ($live)"
+} else {
+  let local = (open --raw dist/index.html | parse --regex $bundle_re | get -o 0.capture0)
+  if $live == $local {
+    print $"  ✓ live web vault is this checkout's build: v($version), ($live)"
+  } else {
+    print -e $"  ✗ live bundle ($live) differs from this checkout's build ($local)"
+    $bad += 1
+  }
+}
+if $bad > 0 { exit 1 }
+'''
+
+[tasks.logs]
+description = "Stream live production logs (wrangler tail). Ctrl-C to stop."
+depends     = ["install"]
+raw         = true
 run         = "wrangler tail"
 
-# ── Bootstrap tasks (run once per environment) ─────────────────────────────
+# ── Production database ─────────────────────────────────────────────────────
 
-[tasks."d1:migrate"]
-description = "Apply migrations/0001_init.sql to the remote D1 database (idempotent: re-running on a populated DB will error harmlessly)."
-run         = "wrangler d1 execute nodewarden-db --remote --file migrations/0001_init.sql"
+[tasks."db:snapshot"]
+description = "Record a restore point for the production vault database (a D1 Time Travel bookmark) in .wrangler/restore-points.log, with the time, git commit and app version. Read-only."
+depends     = ["install"]
+shell       = "nu -c"
+quiet       = true
+run         = '''
+let out = (^wrangler d1 time-travel info $env.NODEWARDEN_DB | complete)
+if $out.exit_code != 0 { print -e $out.stderr; exit 1 }
+let bookmark = ($out.stdout | parse --regex "bookmark is '([^']+)'" | get -o 0.capture0)
+if $bookmark == null { print -e $out.stdout; print -e "✗ no bookmark in wrangler's output"; exit 1 }
+let when = (date now | date to-timezone UTC | format date "%Y-%m-%dT%H:%M:%SZ")
+let commit = (^git rev-parse --short HEAD | str trim)
+let version = (open --raw shared/app-version.ts | parse --regex "'([^']+)'" | get 0.capture0)
+mkdir .wrangler
+$"($when)  ($bookmark)  commit ($commit)  v($version)\n" | save --append .wrangler/restore-points.log
+print $"  ✓ restore point ($bookmark)"
+print $"    to go back to it: mise run db:restore ($bookmark)"
+'''
 
-[tasks."jwt:set"]
-description = "Generate a 64-char random JWT_SECRET, store in fnox keychain (NODEWARDEN_JWT_SECRET) AND push to wrangler as Worker secret. Idempotent: replaces both."
-shell = "nu -c"
-run = '''
+[tasks."db:restore"]
+description = "Restore the production vault database to a restore point from db:snapshot (listed in .wrangler/restore-points.log). Everything written after that point is lost."
+usage       = 'arg "<bookmark>" help="Bookmark from .wrangler/restore-points.log"'
+depends     = ["install"]
+confirm     = "Overwrite the production vault database with an earlier state? Everything written after it is lost."
+raw         = true
+run         = 'wrangler d1 time-travel restore "$NODEWARDEN_DB" --bookmark="$usage_bookmark"'
+
+# ── Production secrets ───────────────────────────────────────────────────────
+
+[tasks."secrets:check"]
+description = "Check the production Worker has JWT_SECRET set. Shows secret names only, never values. Read-only."
+depends     = ["install"]
+shell       = "nu -c"
+quiet       = true
+run         = '''
+let names = (^wrangler secret list --format json | from json | get name)
+if "JWT_SECRET" in $names {
+  print "  ✓ JWT_SECRET is set"
+} else {
+  print -e "  ✗ JWT_SECRET is missing: mise run secrets:rotate-jwt"
+  exit 1
+}
+'''
+
+[tasks."secrets:rotate-jwt"]
+description = "Generate a new random JWT_SECRET, keep a copy in the macOS keychain (fnox: NODEWARDEN_JWT_SECRET), then set it on the Worker. Signs every client out, and scheduled-backup settings (encrypted with this secret) must be re-saved by an admin afterwards."
+depends     = ["install"]
+confirm     = "Rotate JWT_SECRET? Every client is signed out and scheduled-backup settings must be re-saved."
+shell       = "nu -c"
+quiet       = true
+run         = '''
 let secret = (^openssl rand -base64 48 | str trim)
 $secret | ^fnox set --global -p keychain NODEWARDEN_JWT_SECRET
 $secret | ^wrangler secret put JWT_SECRET
-print "✓ JWT_SECRET stored in fnox + wrangler"
-print "  Back up offline:  fnox get NODEWARDEN_JWT_SECRET | pbcopy  →  paste into iCloud Notes / paper"
+print "  ✓ JWT_SECRET rotated; copy kept in the keychain as NODEWARDEN_JWT_SECRET"
 '''
 
-# Nodewarden health probes.
+# ── Cloudflare login ─────────────────────────────────────────────────────────
 
-[tasks."nw:url"]
-description = "HTTP smoke test: GET /alive on the deployed NodeWarden. Hardcoded URL — no wrangler auth needed."
-shell = "nu -c"
-run = '''
-let url = "https://nodewarden.gedw99.workers.dev"
-print $"→ ($url)/alive"
-let code = (^curl -sS -o /dev/null -w '%{http_code}' $"($url)/alive" | str trim)
-if $code == "200" {
-  print "  ✓ HTTP 200"
-} else {
-  print --stderr $"  ✗ HTTP ($code)"
-  exit 1
-}
+[tasks."cf:login"]
+description = "Sign wrangler in to Cloudflare (opens a browser). Once per machine, or when the login expires."
+depends     = ["install"]
+raw         = true
+run         = "wrangler login"
+
+[tasks."cf:whoami"]
+description = "Show which Cloudflare account wrangler is signed in to. Read-only."
+depends     = ["install"]
+run         = "wrangler whoami"
+
+# ── Bitwarden CLI (whichever server `bw` is signed in to; see bw:status) ─────
+
+[tasks."bw:status"]
+description = "Show which server the Bitwarden CLI is signed in to (bitwarden.com or a self-hosted one), the account and the lock state. Shows no secrets."
+shell       = "nu -c"
+quiet       = true
+run         = "^bw status | from json | select serverUrl userEmail status lastSync? | print"
+
+[tasks."bw:unlock"]
+description = "Unlock the Bitwarden CLI vault (asks for your master password) and keep the session in the macOS keychain as BW_SESSION, where fnox and bw:list read it."
+raw         = true
+shell       = "nu -c"
+quiet       = true
+run         = '''
+let session = (^bw unlock --raw | str trim)
+$session | ^fnox set --global -p keychain BW_SESSION
+print "  ✓ unlocked; session kept in the keychain as BW_SESSION"
 '''
 
-[tasks."nw:jwt"]
-description = "Confirm JWT_SECRET is set on the NodeWarden Worker."
-shell = "nu -c"
-run = '''
-$env.CLOUDFLARE_API_TOKEN = (^fnox get CLOUDFLARE_API_TOKEN | str trim)
-let listing = (^wrangler secret list | complete | get stdout)
-if ($listing | str contains '"name": "JWT_SECRET"') {
-  print "  ✓ JWT_SECRET set on Worker"
-} else {
-  print --stderr "  ✗ JWT_SECRET missing — run mise run jwt:set"
-  exit 1
-}
-'''
+[tasks."bw:list"]
+description = "List the vault's login items with their password lengths (never the values). Needs an unlocked session: mise run bw:unlock."
+run         = "nu scripts/bw-list.nu"
+
+# ── Upstream ─────────────────────────────────────────────────────────────────
+
+[tasks."upstream:sync"]
+description  = "Merge the latest upstream (shuaiplus/nodewarden) main into this checkout, then run the tests. Doesn't push or deploy; on a merge conflict it stops for you to resolve."
+run          = ["git fetch upstream --tags", "git merge --no-edit upstream/main"]
+depends_post = ["test"]
