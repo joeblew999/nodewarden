@@ -3,6 +3,14 @@
 
 # ── This Mac ─────────────────────────────────────────────────────────────────
 
+["check:scripts"]
+description = "Check that every Nushell and sh script in joeblew999/ parses, without running any of them. Changes nothing."
+run         = '''
+set -e
+for f in joeblew999/*.nu; do nu --no-config-file -c "nu-check --debug '$f'" > /dev/null; echo "  ✓ $f"; done
+for f in joeblew999/*.sh; do sh -n "$f"; echo "  ✓ $f"; done
+'''
+
 [setup]
 description = "Set up this Mac for NodeWarden; safe to re-run. Installs the tools (bw, fnox, nushell, node, npm packages), saves NodeWarden's address in joeblew999/local.env (asks the first time; never committed), connects the command line and every project's fnox to NodeWarden (asks your API key the first time, and your master password), signs wrangler in to Cloudflare, checks every project can read its secrets, then checks the Bitwarden apps and lists what only you can click."
 raw         = true
@@ -300,7 +308,7 @@ run         = 'nu joeblew999/vault.nu check $usage_project'
 # ── Browser: Chrome, one profile per identity (personal browsing stays in Safari)
 
 ["browser:dev"]
-description = "Open Chrome as your everyday profile, for every project's accounts (Cloudflare, GitHub, Fly…). Until it's done, also opens the Bitwarden extension's page and Chrome's password setting, and says the clicks that connect Bitwarden to NodeWarden."
+description = "Open Chrome as the separate \"Dev\" profile (created the first time, Chrome's own password saving off), for every project's accounts (Cloudflare, GitHub, Fly…); your everyday Chrome profile stays personal and untouched. Until it's done, also opens the Bitwarden extension's page and says the clicks that connect it to NodeWarden."
 run         = "nu joeblew999/browser.nu dev"
 
 ["browser:remy-sport"]
@@ -310,7 +318,7 @@ run         = "nu joeblew999/browser.nu remy-sport"
 # ── Self-test (local only: production, your keychain and real config untouched)
 
 ["selftest:server"]
-description = "Run a throwaway local NodeWarden on 127.0.0.1:PORT with its own empty data (.wrangler/selftest/PORT), for vault:selftest. Production is not touched."
+description = "Run a throwaway local NodeWarden on 127.0.0.1:PORT with its own empty data (.wrangler/selftest/PORT), for vault:selftest. Production is not touched. Start the second only after the first says \"Ready on\": both build the same web files at start."
 hide        = true
 usage       = 'arg "<port>"'
 run         = 'wrangler dev -c wrangler.toml --ip 127.0.0.1 --local-protocol https --port "$usage_port" --persist-to ".wrangler/selftest/$usage_port" --inspector-port "$((usage_port - 30000))" --var JWT_SECRET:selftest-only-jwt-secret-0123456789abcdef0123456789 --show-interactive-dev-session=false'

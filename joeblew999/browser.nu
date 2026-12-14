@@ -1,14 +1,15 @@
 #!/usr/bin/env nu
 # Run via mise tasks only: browser:dev, browser:remy-sport.
 #
-# Opens Chrome as the right profile. One profile per identity: your everyday
-# one for every project's accounts, "Remy Sport" for the brand's own accounts
-# (its cookies and logins kept apart). Personal browsing stays in Safari.
+# Opens Chrome as the right profile. One profile per identity, each its own
+# window: "Dev" for every project's accounts, "Remy Sport" for the brand's own.
+# Your everyday Chrome profile (and Safari) stay personal and are not touched.
 # Each run checks the profile and opens only what's still missing: the
 # Bitwarden extension's page, and Chrome's password setting while Chrome
 # still offers to save passwords itself (it would ask alongside Bitwarden).
 
 const EXT = "nngceckbapebfimnlniiiahkandclblb"
+const ICLOUD = "pejdijmoenmkgeppbflobdenhhabjlaj"   # Apple's iCloud Passwords extension
 const STORE = "https://chromewebstore.google.com/detail/bitwarden-password-manager/nngceckbapebfimnlniiiahkandclblb"
 
 def chrome-dir [] { $env.HOME | path join "Library/Application Support/Google/Chrome" }
@@ -21,11 +22,21 @@ def url [] {
 
 # The NodeWarden account email this Mac's command line is signed in with.
 def account-email [] {
-  let st = (with-env {BITWARDENCLI_APPDATA_DIR: ($env.NODEWARDEN_BW_DIR? | default "")} { do { ^bw status } | complete })
-  try { $st.stdout | from json | get -o userEmail | default "the one you log in to the website with" } catch { "the one you log in to the website with" }
+  let fallback = "the one you log in to the website with"
+  try {
+    with-env {BITWARDENCLI_APPDATA_DIR: $env.NODEWARDEN_BW_DIR} { do { ^bw status } | complete } | get stdout | from json | get -o userEmail | default $fallback
+  } catch { $fallback }
 }
 
 def read-json [p: string] { if ($p | path exists) { try { open --raw $p | from json } catch { {} } } else { {} } }
+
+# Whether an extension is installed and switched on in a profile.
+def ext-on [dir: string, id: string] {
+  if not (chrome-dir | path join $dir "Extensions" $id | path exists) { return false }
+  let s = (read-json (chrome-dir | path join $dir "Secure Preferences") | get -o extensions.settings | default {} | get -o $id | default {})
+  let r = ($s | get -o disable_reasons | default [])
+  (($s | get -o state | default 1) != 0) and (if ($r | describe) =~ "list" { $r | is-empty } else { $r == 0 })
+}
 
 # The name Chrome shows for a profile (on the round button, top right).
 def shown-name [dir: string, fallback: string] {
@@ -35,11 +46,21 @@ def shown-name [dir: string, fallback: string] {
 def open-profile [dir: string, fallback: string, folders: string] {
   let u = (url)
   let has_ext = (chrome-dir | path join $dir "Extensions" $EXT | path exists)
-  let chrome_saves = ((read-json (chrome-dir | path join $dir "Preferences")) | get -o credentials_enable_service) != false
-  let tabs = ([] | append (if $has_ext { [] } else { [$STORE] }) | append (if $chrome_saves { ["chrome://password-manager/settings"] } else { [] }))
+  # iCloud Passwords, when on, takes over Chrome's own "Offer to save passwords"
+  # setting (Chrome then says "iCloud Passwords is controlling this setting").
+  let icloud = (ext-on $dir $ICLOUD)
+  let chrome_saves = (not $icloud) and (((read-json (chrome-dir | path join $dir "Preferences")) | get -o credentials_enable_service) != false)
+  let tabs = ([] | append (if $has_ext { [] } else { [$STORE] })
+    | append (if $icloud { [$"chrome://extensions/?id=($ICLOUD)"] } else { [] })
+    | append (if $chrome_saves { ["chrome://password-manager/settings"] } else { [] }))
   ^open -na "Google Chrome" --args $"--profile-directory=($dir)" --no-first-run ...(if ($tabs | is-empty) { ["chrome://newtab"] } else { $tabs })
   let name = (shown-name $dir $fallback)
   print $"  ✓ Chrome opened as \"($name)\": that name is on the round button at the top right of the window."
+  if $icloud {
+    print "  ! Apple's iCloud Passwords extension is on here, so it offers to save logins too."
+    print "    To have only Bitwarden: in the tab that opened, switch iCloud Passwords off. Then run"
+    print "    this again (it says if anything is left). The same switch turns it back on."
+  }
   if $chrome_saves {
     print "  ! Chrome still offers to save passwords here. In the settings tab that opened, switch off"
     print "    \"Offer to save passwords\", so only Bitwarden asks."
@@ -65,17 +86,24 @@ def open-profile [dir: string, fallback: string, folders: string] {
   print $"  When Bitwarden offers to save a login here, pick the folder: ($folders)."
 }
 
+# A separate Chrome profile, created the first time with Chrome's own password
+# saving off (Bitwarden saves logins instead).
+def ensure-profile [name: string] {
+  let dir = (chrome-dir | path join $name)
+  if not ($dir | path exists) {
+    mkdir $dir
+    {profile: {name: $name, password_manager_enabled: false}, credentials_enable_service: false, credentials_enable_autosignin: false} | to json | save ($dir | path join "Preferences")
+    print $"  ✓ Chrome profile \"($name)\" created \(Chrome's own password saving off\)"
+  }
+}
+
 def "main dev" [] {
-  open-profile "Default" "Your Chrome" "Shared, or Projects/<repo> for one project's account"
+  ensure-profile "Dev"
+  open-profile "Dev" "Dev" "Shared, or Projects/<repo> for one project's account"
 }
 
 def "main remy-sport" [] {
-  let dir = (chrome-dir | path join "Remy Sport")
-  if not ($dir | path exists) {
-    mkdir $dir
-    {profile: {name: "Remy Sport", password_manager_enabled: false}, credentials_enable_service: false, credentials_enable_autosignin: false} | to json | save ($dir | path join "Preferences")
-    print "  ✓ Chrome profile \"Remy Sport\" created (Chrome's own password saving off)"
-  }
+  ensure-profile "Remy Sport"
   open-profile "Remy Sport" "Remy Sport" "Remy Sport/Social"
 }
 

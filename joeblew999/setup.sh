@@ -18,10 +18,11 @@ step "1/6 Tools"
 echo "  ✓ bw, fnox, nushell, node (mise.toml [tools]) and the npm packages are installed"
 
 step "2/6 NodeWarden's address"
-url="${NODEWARDEN_URL:-}"
+url="${NODEWARDEN_URL:-}" asked=
 if [ -z "$url" ]; then
   printf '  NodeWarden address (https://…): '
   read -r url
+  asked=1
 fi
 url="${url%/}"
 case "$url" in https://?*) ;; *) echo "  ✗ The address must start with https://" >&2; exit 1 ;; esac
@@ -30,7 +31,7 @@ if ! curl -fsS -o /dev/null --max-time 15 $k "$url/alive" 2>/dev/null; then
   echo "  ✗ NodeWarden doesn't answer at $url (check the address, or mise run edge:status)." >&2
   exit 1
 fi
-if ! grep -qs '^NODEWARDEN_URL=' "$local_env"; then
+if [ -n "$asked" ] && ! grep -qs '^NODEWARDEN_URL=' "$local_env"; then
   printf '# This checkout only, never committed: where NodeWarden answers.\nNODEWARDEN_URL=%s\n' "$url" >> "$local_env"
   echo "  ✓ saved in joeblew999/local.env (never committed, so it stays off GitHub)"
 fi
@@ -85,6 +86,6 @@ cat <<EOF
      Passkeys belong to an address, so add them again after any address change.
   3. Chrome, one profile per identity (each command opens Chrome as that profile
      and says what's left there):
-       mise run browser:dev          every project's accounts
+       mise run browser:dev          every project's accounts ("Dev")
        mise run browser:remy-sport   the Remy Sport brand's own accounts
 EOF
