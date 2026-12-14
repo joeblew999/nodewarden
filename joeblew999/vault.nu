@@ -510,8 +510,11 @@ const SECRET_FILES = [".env" ".env.local" ".env.secrets" ".dev.vars"]
 const NOT_SECRET = '(?i)(_name$|public)'   # a token's name, a public key
 const SECRETISH = '(?i)(secret|token|passw|_pass(_[a-z])?$|private|_key$|_key_|apikey|credential|otp$)'
 
+# Git repos, and any other folder with a fnox.toml (which then isn't in a repo).
 def all-repos [] {
-  ls -a (projects-root) | where type == dir | get name | sort | where {|d| $d | path join ".git" | path exists }
+  ls -a (projects-root) | where type == dir | get name | sort | where {|d|
+    ($d | path join ".git" | path exists) or ($d | path join "fnox.toml" | path exists)
+  }
 }
 
 def problem [what: string, fix: string] { {what: $what, fix: $fix} }
@@ -525,6 +528,15 @@ def env-names [f: string] {
 def reads-fnox [d: string] {
   let skip = ([".git" "node_modules" "target" "dist" ".wrangler" ".venv" "vendor"] | each {|x| $"--exclude-dir=($x)" })
   (do { ^grep -rqIE --exclude=fnox.toml --exclude=*.md ...$skip 'fnox[[:space:]]+(exec|get|export|env|run)' $d } | complete).exit_code == 0
+}
+
+# Files in the repo (not docs, not fnox.toml) with a command that saves a secret
+# to the macOS keychain. Allowed: the vault session itself (BW_SESSION), and a
+# line marked "vault:allow-keychain" with the reason (e.g. a test's own keychain).
+def keychain-writers [d: string] {
+  let skip = ([".git" "node_modules" "target" "dist" ".wrangler" ".venv" "vendor"] | each {|x| $"--exclude-dir=($x)" })
+  let r = (do { ^grep -rInE --exclude=fnox.toml --exclude=*.md ...$skip '(fnox[[:space:]]+set[^#]*-p[[:space:]]*keychain|security[[:space:]]+add-generic-password)' $d } | complete)
+  $r.stdout | lines | where {|l| not ($l =~ 'BW_SESSION|vault:allow-keychain') } | each {|l| $l | split row ":" | first | path relative-to $d } | uniq
 }
 
 def audit-files [d: string, listed: list] {
@@ -556,6 +568,11 @@ def audit-repo [d: string, gprovs: record, plan: list, nw: any] {
   let vault = ($es | where kind in ["vault" "keychain"])
   let own = ($cfg | get -o providers | default {} | columns)
   mut out = []
+  if not ($d | path join ".git" | path exists) {
+    $out = ($out | append (problem "isn't a git repo, so its fnox.toml is in no repo" "make it one (git init, push), or move its fnox.toml into the repo it belongs to"))
+  } else if (do { ^git -C $d ls-files --error-unmatch fnox.toml } | complete).exit_code != 0 {
+    $out = ($out | append (problem "fnox.toml isn't committed (git ignores it, or it was never added), so a fresh clone doesn't know its secrets" "commit it: it holds names only"))
+  }
   for p in ($es | where kind != "keep" | get provider | compact | uniq | where {|p| $p not-in $own }) {
     let g = ($gprovs | get -o $p)
     $out = ($out | append (if $g == null {
@@ -569,6 +586,10 @@ def audit-repo [d: string, gprovs: record, plan: list, nw: any] {
   }
   if ($vault | is-not-empty) and ($text =~ '(?m)^\s*#.*(-p keychain|(macOS|OS) keychain)') {
     $out = ($out | append (problem "its comments still say the secrets live in the keychain" "replace them with the standard header: the folders, and mise run vault:set NAME"))
+  }
+  let writers = (keychain-writers $d)
+  if ($writers | is-not-empty) {
+    $out = ($out | append (problem $"saves secrets to the macOS keychain instead of NodeWarden, in: ($writers | str join ', ')" "have it run mise run vault:set NAME (nodewarden repo) instead"))
   }
   if ($vault | is-not-empty) and not (reads-fnox $d) {
     $out = ($out | append (problem "lists secrets, but nothing in the repo reads them through fnox" "run the tasks that need them through fnox exec"))
@@ -603,6 +624,68 @@ def audit-unused [plan: list, nw: record] {
   | where {|r| $r.folder in [$SHARED $UNUSED $REMY_DEV] or ($r.folder starts-with $"($PROJECTS)/") }
 }
 
+# ── Standard fnox.toml: header and its own providers ─────────────────────────
+
+const STD_START = "# ── NodeWarden: written by `mise run vault:standardize` (nodewarden repo) ──"
+const STD_END = "# ──────────────────────────────────────────────────────────────────────────"
+
+def shared-block [] {
+  [
+    "[providers.shared]"
+    $"# Secrets several projects use: the \"($SHARED)\" folder in NodeWarden."
+    'type    = "bitwarden"'
+    $"profile = \"($PROFILE)\""
+    $"folder  = \"($SHARED)\""
+    ""
+  ]
+}
+
+def std-header [repo: string, uses: list, folder: string] {
+  [$STD_START $"# ($repo)'s secrets live in NodeWarden, the joeblew999 vault; only their names are here."]
+  | append (if "shared" in $uses { [$"#   provider \"shared\"  = folder \"($SHARED)\"  \(secrets several projects use\)"] } else { [] })
+  | append (if "project" in $uses { [$"#   provider \"project\" = folder \"($folder)\"  \(this project's own\)"] } else { [] })
+  | append ["# Add or change a value: mise run vault:set NAME   (in the nodewarden repo)"
+            "# Commands that need them get them through fnox: fnox exec -- <command>"
+            $STD_END ""]
+}
+
+# Inserts block before a project's first provider/secrets section, above the
+# comment paragraph that introduces it (unless that paragraph is the file's header).
+def insert-before-sections [lines: list, block: list] {
+  let first = ($lines | enumerate | where {|r| $r.item =~ '^\s*\[(providers\.|secrets\]|profiles\.)' } | get -o 0.index)
+  if $first == null { return ($lines | append "" | append $block) }
+  let above = ($lines | first $first | reverse | take while {|l| $l =~ '^\s*#' } | length)
+  let at = if $above > 0 and $above < $first { $first - $above } else { $first }
+  $lines | take $at | append $block | append ($lines | skip $at)
+}
+
+# The fnox.toml text as the rule wants it: the standard header at the top and
+# [providers.shared] defined in the file. Changes no secret and no other text.
+def standardize-text [d: string, text: string, gprovs: record] {
+  let cfg = (try { $text | from toml } catch { return $text })
+  let uses = (repo-entries $d $gprovs | where kind in ["vault" "keychain"] | get provider | compact | uniq | where {|p| $p in ["shared" "project"] })
+  if ($uses | is-empty) { return $text }
+  mut lines = ($text | lines)
+  let s = ($lines | enumerate | where item == $STD_START | get -o 0.index)
+  if $s != null {
+    let e = ($lines | enumerate | skip ($s + 1) | where item == $STD_END | get -o 0.index)
+    if $e != null { $lines = ($lines | take $s | append ($lines | skip ($e + 1) | skip while {|l| $l | str trim | is-empty })) }
+  }
+  if ("shared" in $uses) and ("shared" not-in ($cfg | get -o providers | default {} | columns)) {
+    $lines = (insert-before-sections $lines (shared-block))
+  }
+  ((std-header ($d | path basename) $uses (project-folder ($d | path basename))) | append $lines | str join "\n") + "\n"
+}
+
+def show-diff [c: record] {
+  let tmp = (mktemp -d)
+  $c.old | save -f ($tmp | path join "before")
+  $c.new | save -f ($tmp | path join "after")
+  print $"── (short $c.path)"
+  print (^diff -U1 ($tmp | path join "before") ($tmp | path join "after") | complete | get stdout | lines | skip 2 | str join "\n")
+  rm -rf $tmp
+}
+
 # ── Commands ─────────────────────────────────────────────────────────────────
 
 def main [] { print "Use the mise tasks: mise tasks | grep vault:" }
@@ -623,15 +706,8 @@ def "main plan" [] {
 
 # How setup will change every fnox.toml, shown as a diff. Changes nothing.
 def "main preview" [] {
-  let tmp = (mktemp -d)
   let changes = (planned-changes (make-plan))
-  for c in $changes {
-    $c.old | save -f ($tmp | path join "before")
-    $c.new | save -f ($tmp | path join "after")
-    print $"── (short $c.path)"
-    print (^diff -U1 ($tmp | path join "before") ($tmp | path join "after") | complete | get stdout | lines | skip 2 | str join "\n")
-  }
-  rm -rf $tmp
+  for c in $changes { show-diff $c }
   if ($changes | is-empty) { print "Nothing to change: every project already reads from NodeWarden." }
 }
 
@@ -883,6 +959,32 @@ def "main rename" [old: string, new: string] {
   if $r.exit_code != 0 { error make {msg: $"($old) not renamed: ($r.stderr | str trim)"} }
   do -i { ^fnox daemon clear } | complete | ignore
   print $"  ✓ ($old) → ($new)(if $folder == null { '' } else { $' in "($folder)"' })"
+}
+
+# Brings every project's fnox.toml to the standard; shows the change, writes it with --apply.
+def "main standardize" [--apply] {
+  let gprovs = (open (global-config) | get -o providers | default {})
+  let changes = (project-dirs | each {|d|
+    let f = ($d | path join "fnox.toml")
+    let old = (open --raw $f)
+    {path: $f, old: $old, new: (standardize-text $d $old $gprovs)}
+  } | where {|c| $c.old != $c.new })
+  if ($changes | is-empty) { print "✓ Every fnox.toml already has the standard header and its own providers."; return }
+  # Safety: the result must parse and list exactly the same secrets.
+  for c in $changes {
+    let a = ($c.old | from toml)
+    let b = (try { $c.new | from toml } catch { error make {msg: $"(short $c.path): the standard version would not parse; nothing written"} })
+    if ($a | get -o secrets) != ($b | get -o secrets) or ($a | get -o profiles) != ($b | get -o profiles) {
+      error make {msg: $"(short $c.path): the standard version would change its secrets; nothing written"}
+    }
+  }
+  if not $apply {
+    for c in $changes { show-diff $c }
+    print $"($changes | length) fnox.toml files would change. Write them: mise run vault:standardize --apply"
+    return
+  }
+  for c in $changes { $c.new | save -f $c.path; print $"  ✓ (short $c.path)" }
+  print $"($changes | length) files written; commit them in each repo."
 }
 
 def "main audit" [] {

@@ -1,7 +1,11 @@
-# nodewarden — secrets resolved from the macOS keychain.
-#
-# Write a secret with:   fnox set --global -p keychain <KEY>
-#
+# ── NodeWarden: written by `mise run vault:standardize` (nodewarden repo) ──
+# nodewarden's secrets live in NodeWarden, the joeblew999 vault; only their names are here.
+#   provider "shared"  = folder "Shared"  (secrets several projects use)
+#   provider "project" = folder "Projects/nodewarden"  (this project's own)
+# Add or change a value: mise run vault:set NAME   (in the nodewarden repo)
+# Commands that need them get them through fnox: fnox exec -- <command>
+# ──────────────────────────────────────────────────────────────────────────
+
 # Shared item names ARE the cross-repo contract — renaming a key here
 # without updating every consumer breaks auth silently. Coordinate name
 # changes across repos.
@@ -9,6 +13,12 @@
 # This file is the manifest of what the repo *needs* — fnox tasks in
 # mise.toml inject them as env vars at deploy/dev time via `fnox exec`.
 
+
+[providers.shared]
+# Secrets several projects use: the "Shared" folder in NodeWarden.
+type    = "bitwarden"
+profile = "NodeWarden"
+folder  = "Shared"
 
 [providers.keychain]
 type = "keychain"

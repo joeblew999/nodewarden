@@ -258,6 +258,11 @@ confirm     = "Copy your vault from bitwarden.com into NodeWarden and switch eve
 raw         = true
 run         = "sh joeblew999/vault-session.sh setup"
 
+["vault:standardize"]
+description = "Give every joeblew999 repo's fnox.toml the standard header (which NodeWarden folders its secrets come from, how to add one) and its own [providers.shared], as vault:audit's rule asks. Shows the changes; writes them only with --apply. Touches no secret and no other text."
+usage       = 'flag "--apply" help="write the changes (without it, only show them)"'
+run         = 'if [ "${usage_apply:-false}" = true ]; then nu joeblew999/vault.nu standardize --apply; else nu joeblew999/vault.nu standardize; fi'
+
 ["vault:audit"]
 description = "Check every joeblew999 repo and NodeWarden against the one rule (each repo's fnox.toml lists its secrets and says which NodeWarden folders they come from; they live in NodeWarden; the repo reads them through fnox; no .env/.dev.vars holds secrets) and list only what breaks it, each with its fix. Names only, changes nothing; exits 1 while anything is left to fix."
 run         = "nu joeblew999/vault.nu audit"

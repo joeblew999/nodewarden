@@ -120,9 +120,9 @@ def main [] {
                   NODE_TLS_REJECT_UNAUTHORIZED: "0", NODE_NO_WARNINGS: "1", BW_NOINTERACTION: "true"}
 
   # keychain-only secret (test service)
-  with-env $env_test { do { cd $base; "kc-value" | ^fnox set --global -p keychain KC_ONLY } | complete | ignore }
+  with-env $env_test { do { cd $base; "kc-value" | ^fnox set --global -p keychain KC_ONLY } | complete | ignore }   # vault:allow-keychain (the test's own keychain service)
   # the value behind an empty "pointer" item (account name differs from the item name)
-  with-env $env_test { do { cd $base; "kc-ptr-value" | ^fnox set --global -p keychain KC_PTR_ACCT } | complete | ignore }
+  with-env $env_test { do { cd $base; "kc-ptr-value" | ^fnox set --global -p keychain KC_PTR_ACCT } | complete | ignore }   # vault:allow-keychain (the test's own keychain service)
 
   # ── seed the "old vault" (server 8787)
   print "seeding the stand-in old vault…"
