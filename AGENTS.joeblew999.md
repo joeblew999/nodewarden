@@ -12,7 +12,8 @@ through `mise run <task>`. Never call `wrangler`, `npm`, `npx`, `node`, `bw`,
 Claude Code enforces this with deny rules in `.claude/settings.json`.
 
 Tasks that change production (`deploy`, `deploy:rollback`, `db:restore`,
-`secrets:rotate-jwt`, `vault:setup`) ask for confirmation and refuse to run
+`secrets:rotate-jwt`, `vault:setup`, `edge:setup`, `edge:remove-site`,
+`cleanup:doors-try`) ask for confirmation and refuse to run
 without a terminal unless given `--yes`. Agents never pass `--yes`: a person
 runs these. Everything else is safe for an agent to run.
 
@@ -53,6 +54,22 @@ a second account and a copy, not a shared collection.
 If a needed operation has no task, add one to `mise.toml` (clear name, a
 description that says what it touches, `confirm` if it changes production)
 rather than running the command by hand.
+
+## Production address
+
+NodeWarden answers only on a host of a Cloudflare domain on this account, set
+as `NODEWARDEN_URL` in `mise.local.toml` (git ignores it, so the address stays
+out of this public repo; mise refuses to run without it). `mise run deploy`
+attaches the route (`wrangler deploy --routes`) and refuses if the host has
+no DNS record; `wrangler.toml` keeps the workers.dev address and preview URLs
+off, and `verify` checks the old address stays off. `edge:setup` adds the
+proxied DNS record (AAAA 100::; the zone's wildcard certificate covers it, so
+no certificate names the host) and a rate limit on the sign-in endpoints;
+`edge:status` checks all of it. `edge:site HOST` / `edge:remove-site HOST`
+list / delete everything that serves an old hostname on the domain.
+When the address changes, `vault:unlock` signs the command line in at the new
+one once it answers (API key, master password) and keeps using the old one
+until then. Passkeys belong to an address: add them again after a move.
 
 ## Branches
 

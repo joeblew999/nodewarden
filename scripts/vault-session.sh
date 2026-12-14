@@ -25,6 +25,19 @@ state() { env -u BW_SESSION BITWARDENCLI_APPDATA_DIR="$1" ${2:+BW_SESSION="$2"} 
 server() { env -u BW_SESSION BITWARDENCLI_APPDATA_DIR="$1" bw status 2>/dev/null | field serverUrl; }
 saved_session() { FNOX_NON_INTERACTIVE=1 fnox get BW_SESSION </dev/null 2>/dev/null || true; }
 same_url() { [ "${1%/}" = "${2%/}" ]; }
+# Does NodeWarden answer at this address? (-k only for the self-test's local servers)
+alive() {
+  k=; [ "${NODE_TLS_REJECT_UNAUTHORIZED:-}" = 0 ] && k=-k
+  curl -fsS -o /dev/null --max-time 15 $k "${1%/}/alive" 2>/dev/null
+}
+sign_out() {
+  env -u BW_SESSION BITWARDENCLI_APPDATA_DIR="$dst_dir" bw logout >/dev/null 2>&1 || true
+  if [ "$(state "$dst_dir")" != unauthenticated ]; then
+    echo "  ✗ Could not sign this Mac's command line out of NodeWarden ($dst_dir)." >&2
+    exit 1
+  fi
+  VAULT_TARGET_SESSION=""
+}
 
 if [ "$cmd" = unlock ] && ! grep -q '^\[providers\.shared\]' "$config" 2>/dev/null; then
   echo "  ✗ Projects still read from bitwarden.com. Run mise run vault:setup first (it unlocks NodeWarden as part of the move)." >&2
@@ -67,9 +80,17 @@ sync_nodewarden() {
 
 case "$(state "$dst_dir")" in
   unlocked|locked)
-    if ! same_url "$(server "$dst_dir")" "$NODEWARDEN_URL"; then
-      echo "  ✗ This Mac's NodeWarden command line is signed in to $(server "$dst_dir"), not $NODEWARDEN_URL." >&2
-      exit 1
+    # NODEWARDEN_URL (mise.local.toml) is where NodeWarden lives. When it moves
+    # there, sign in there once; until it answers there, keep using the old one.
+    was="$(server "$dst_dir")"
+    if ! same_url "$was" "$NODEWARDEN_URL"; then
+      if alive "$NODEWARDEN_URL"; then
+        sign_out
+        api_key_signin "NodeWarden moved from $was to $NODEWARDEN_URL, so this Mac's command line signs in there once."
+      else
+        echo "  ! NodeWarden doesn't answer at $NODEWARDEN_URL yet (mise run edge:setup, then mise run deploy): using $was until it does."
+        NODEWARDEN_URL="$was"
+      fi
     fi ;;
   *) api_key_signin "First sign-in of this Mac's command line to NodeWarden ($NODEWARDEN_URL)." ;;
 esac
@@ -80,8 +101,7 @@ unlock_nodewarden
 # unused for 30 days, or when you sign out all devices: then sign in again.
 if ! out=$(sync_nodewarden); then
   if [ "$(state "$dst_dir")" = unauthenticated ] || printf '%s' "$out" | grep -qiE 'invalid|expired|unauthori|401|refresh|logged|grant|security stamp'; then
-    env -u BW_SESSION BITWARDENCLI_APPDATA_DIR="$dst_dir" bw logout >/dev/null 2>&1 || true
-    VAULT_TARGET_SESSION=""
+    sign_out
     api_key_signin "NodeWarden no longer accepts this Mac's command-line sign-in (unused for 30 days, or all devices signed out)."
     unlock_nodewarden
     if ! out=$(sync_nodewarden); then

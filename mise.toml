@@ -2,7 +2,8 @@
 # here, run with `mise run <task>`. `mise tasks` lists them.
 #
 # Tasks that change production (deploy, deploy:rollback, db:restore,
-# secrets:rotate-jwt, vault:setup) ask "are you sure?" first. Without a
+# secrets:rotate-jwt, vault:setup, edge:setup, edge:remove-site,
+# cleanup:doors-try) ask "are you sure?" first. Without a
 # terminal they refuse to run unless given --yes, so a person always says yes.
 #
 # wrangler is the version pinned in package-lock.json (node_modules/.bin is
@@ -19,7 +20,11 @@ idiomatic_version_file_enable_tools = ["node"]
 
 [env]
 _.path         = ["{{config_root}}/node_modules/.bin"]
-NODEWARDEN_URL = "https://nodewarden.gedw99.workers.dev"
+# Where NodeWarden answers: a host on your own Cloudflare domain. Set in
+# mise.local.toml (git ignores it), so the address stays out of this public repo.
+NODEWARDEN_URL = { required = "Set NODEWARDEN_URL = \"https://<host>\" under [env] in mise.local.toml (this checkout only; git ignores it)." }
+# The old workers.dev address. deploy keeps it off; verify checks it stays off.
+NODEWARDEN_WORKERS_DEV = "https://nodewarden.gedw99.workers.dev"
 NODEWARDEN_DB  = "nodewarden-db"
 # Bitwarden CLI data for the NodeWarden account, kept apart from any other
 # Bitwarden login on this Mac. fnox uses the same place (profile "NodeWarden").
@@ -77,10 +82,22 @@ run         = "npm run dev"
 # ── Production ───────────────────────────────────────────────────────────────
 
 [tasks.deploy]
-description  = "Deploy this checkout to production. Runs the tests and records a database restore point first, asks for confirmation, deploys (wrangler builds dist/), then runs verify."
+description  = "Deploy this checkout to production at NODEWARDEN_URL (a route on your own domain; the old workers.dev address and preview URLs stay off). Runs the tests and records a database restore point first, asks for confirmation, deploys (wrangler builds dist/), then runs verify. Refuses if the address has no DNS record yet (mise run edge:setup)."
 depends      = ["test", "db:snapshot"]
 confirm      = "Deploy this checkout to production?"
-run          = "wrangler deploy"
+run          = '''
+host=$(printf '%s' "$NODEWARDEN_URL" | sed -E 's#^https://([^/:]+)/?$#\1#')
+case "$host" in
+  ""|*/*|*:*|*.workers.dev) echo "  ✗ NODEWARDEN_URL must be https://<host on your own Cloudflare domain> (in mise.local.toml); it is '$NODEWARDEN_URL'" >&2; exit 1 ;;
+esac
+# ask the domain's own nameserver, so a stale "no such name" in a DNS cache can't fool this
+ns=$(dig +short NS "${host#*.}" | head -1)
+if [ -z "$(dig +short "$host" ${ns:+@$ns})" ]; then
+  echo "  ✗ $host has no DNS record yet, so NodeWarden would be unreachable: mise run edge:setup first" >&2
+  exit 1
+fi
+wrangler deploy --routes "$host/*"
+'''
 depends_post = ["verify"]
 
 [tasks."deploy:status"]
@@ -102,17 +119,22 @@ raw         = true
 run         = 'wrangler rollback ${usage_version_id:-}'
 
 [tasks.verify]
-description = "Check production: /alive and /api/config answer 200, the live web vault is the same build as dist/ in this checkout, and JWT_SECRET is set. Read-only."
+description = "Check production: NODEWARDEN_URL's /alive and /api/config answer 200, the live web vault is the same build as dist/ in this checkout, the old workers.dev address is off, and JWT_SECRET is set. Read-only."
 depends     = ["secrets:check"]
 shell       = "nu -c"
 quiet       = true
 run         = '''
 let url = $env.NODEWARDEN_URL
+def code [u: string] { do { ^curl -s -o /dev/null -w "%{http_code}" --max-time 15 $u } | complete | get stdout }
 mut bad = 0
-for p in ["/alive" "/api/config"] {
-  let code = (^curl -sS -o /dev/null -w "%{http_code}" $"($url)($p)")
-  if $code == "200" { print $"  ✓ ($p) → 200" } else { print -e $"  ✗ ($p) → HTTP ($code)"; $bad += 1 }
+# a new address can take a minute to answer everywhere: give it two
+mut first = (code $"($url)/alive")
+for i in 1..12 { if $first == "200" { break }; sleep 10sec; $first = (code $"($url)/alive") }
+for r in [["/alive" $first] ["/api/config" (code $"($url)/api/config")]] {
+  if $r.1 == "200" { print $"  ✓ ($url)($r.0) → 200" } else { print -e $"  ✗ ($url)($r.0) → (if $r.1 == '000' { 'no answer' } else { $'HTTP ($r.1)' })"; $bad += 1 }
 }
+let old = (code $"($env.NODEWARDEN_WORKERS_DEV)/alive")
+if $old == "200" { print -e $"  ✗ the old address ($env.NODEWARDEN_WORKERS_DEV) still answers"; $bad += 1 } else { print $"  ✓ the old address ($env.NODEWARDEN_WORKERS_DEV) is off" }
 let version = (open --raw shared/app-version.ts | parse --regex "'([^']+)'" | get 0.capture0)
 let bundle_re = 'src="/(assets/index-[^"]+\.js)"'
 let live = (^curl -sS $"($url)/" | parse --regex $bundle_re | get -o 0.capture0)
@@ -135,6 +157,41 @@ description = "Stream live production logs (wrangler tail). Ctrl-C to stop."
 depends     = ["install"]
 raw         = true
 run         = "wrangler tail"
+
+# ── Production address: NodeWarden on your own Cloudflare domain ────────────
+
+[tasks."edge:status"]
+description = "Show how NodeWarden's address (NODEWARDEN_URL) is set up on Cloudflare: DNS record, route, certificate, sign-in rate limit, Bot Fight Mode, and that the old workers.dev address is off. Read-only. Needs vault:unlock (reads CLOUDFLARE_API_TOKEN)."
+run         = "nu scripts/edge.nu status"
+
+[tasks."edge:setup"]
+description = "Add the proxied DNS record for NODEWARDEN_URL's host and a rate limit on the sign-in endpoints (Cloudflare API). Safe to re-run. Then mise run deploy attaches the route and turns the old address off. Needs vault:unlock."
+confirm     = "Add NodeWarden's DNS record and sign-in rate limit on Cloudflare?"
+run         = "nu scripts/edge.nu setup"
+
+[tasks."edge:site"]
+description = "List everything on Cloudflare that serves a hostname on the domain: DNS records, Worker routes and custom domains, rules naming it, and the Workers or Cloudflare Tunnel behind it (marking those that serve nothing else). Read-only. Needs vault:unlock."
+usage       = 'arg "<host>" help="Hostname, e.g. old.example.com"'
+run         = 'nu scripts/edge.nu site "$usage_host"'
+
+[tasks."edge:remove-site"]
+description = "Delete everything edge:site lists for a hostname: its rules, routes, custom domains and DNS records, and the Workers and tunnel that serve nothing else. For retiring an old site. Refuses NodeWarden's own address. Needs vault:unlock."
+usage       = 'arg "<host>" help="Hostname to remove, e.g. old.example.com"'
+confirm     = "Delete everything on Cloudflare for {{usage.host}} (run mise run edge:site {{usage.host}} first to see it)? Deleted Workers can't be restored."
+run         = 'nu scripts/edge.nu remove-site "$usage_host"'
+
+# One-off: retire the old doors-try experiment (remove these two tasks after).
+
+[tasks."cleanup:doors-try:preview"]
+description = "Show everything cleanup:doors-try would delete: doors.ubuntusoftware.net with its rate-limit rule and Cloudflare Tunnel, the doors-try apps on Fly.io, and the GitHub repo joeblew999/doors-try. Read-only. Needs vault:unlock."
+tools       = { flyctl = "0.5.27" }
+run         = "nu scripts/cleanup-doors-try.nu preview"
+
+[tasks."cleanup:doors-try"]
+description = "Delete the old doors-try experiment everywhere: its Fly.io apps (machines and volumes), doors.ubuntusoftware.net with its rate-limit rule and Cloudflare Tunnel, and the GitHub repo joeblew999/doors-try. Can't be undone. Needs vault:unlock."
+confirm     = "Delete doors-try for good: its Fly.io apps, doors.ubuntusoftware.net and its tunnel on Cloudflare, and the GitHub repo joeblew999/doors-try?"
+tools       = { flyctl = "0.5.27" }
+run         = "nu scripts/cleanup-doors-try.nu run"
 
 # ── Production database ─────────────────────────────────────────────────────
 

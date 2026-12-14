@@ -221,6 +221,27 @@ def main [] {
   let got = (reads $t ($root | path join "proj-a") A_ONLY "")
   if $got.exit_code != 0 or ($got.stdout | str trim) != "a-only-value" { $fails = ($fails | append "after signing in again, proj-a cannot read A_ONLY") }
 
+  # NodeWarden moves to a new address (NODEWARDEN_URL in mise.local.toml changes).
+  # Not answering there yet: keep using the old address, asking nothing.
+  let early = (at-prompt ($env_test | reject BW_NOINTERACTION | merge {NODEWARDEN_URL: "https://127.0.0.1:47999"}) $base $vault "unlock" [])
+  if not ($early.stdout =~ "doesn't answer at") or not ($early.stdout =~ 'NodeWarden unlocked') { $fails = ($fails | append "vault:unlock did not keep using the old address while the new one doesn't answer yet") }
+  # Answering there (the same test server under another name, as after
+  # mise run deploy): sign in there once with the API key, then reads work.
+  for move in [[($DST_URL | str replace "127.0.0.1" "localhost") "moved"] [$DST_URL "moved back"]] {
+    let mv = (at-prompt ($env_test | reject BW_NOINTERACTION | merge {NODEWARDEN_URL: $move.0}) $base $vault "unlock" [
+      ["client_id:" $key.client_id] ["client_secret:" $key.client_secret] ["Master password:" $PW]])
+    let now = (with-env {BITWARDENCLI_APPDATA_DIR: $dst_dir} { ^bw status | complete | get stdout | from json | get serverUrl | str trim -c '/' })
+    let ms = (with-env $env_test { do { cd $base; ^fnox get BW_SESSION } | complete | get stdout | str trim })
+    let mg = (reads ($env_test | merge {VAULT_TARGET_SESSION: $ms}) ($root | path join "proj-a") A_ONLY "")
+    if not ($mv.stdout =~ 'NodeWarden moved from') or $now != $move.0 or $mg.exit_code != 0 or ($mg.stdout | str trim) != "a-only-value" {
+      $fails = ($fails | append $"NodeWarden ($move.1) to ($move.0): the command line did not follow \(it is on ($now)\), or proj-a cannot read A_ONLY")
+    }
+  }
+
+  # signing in again ended the earlier session: use the current one from here on
+  let ds = (with-env $env_test { do { cd $base; ^fnox get BW_SESSION } | complete | get stdout | str trim })
+  let t = ($env_test | merge {VAULT_TARGET_SESSION: $ds})
+
   # re-running is safe: nothing copied twice, nothing left to switch
   # the old vault signed in again: still nothing to copy (renamed ones included)
   with-env {BITWARDENCLI_APPDATA_DIR: $src_dir, NODE_TLS_REJECT_UNAUTHORIZED: "0"} { ^bw logout | complete | ignore }
@@ -240,7 +261,7 @@ def main [] {
   rm -rf $base
 
   print ""
-  if ($fails | is-empty) { print "✓ self-test passed: copy, folders, website login, note, keychain secret, keychain placeholder, partial-name check, switch-over, profiles, vault:set, vault:rename, lock/unlock, signing in again and re-run all work" } else {
+  if ($fails | is-empty) { print "✓ self-test passed: copy, folders, website login, note, keychain secret, keychain placeholder, partial-name check, switch-over, profiles, vault:set, vault:rename, lock/unlock, signing in again, moving address and re-run all work" } else {
     for f in $fails { print $"✗ ($f)" }
     exit 1
   }
