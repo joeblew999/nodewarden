@@ -327,31 +327,15 @@ description = "Check that every secret each joeblew999 project lists in its fnox
 usage       = 'arg "[project]" help="Only check this project (folder name under joeblew999/)"'
 run         = 'nu scripts/vault.nu check $usage_project'
 
-# ── Browser: Remy Sport logins saved straight into NodeWarden ────────────────
+# ── Browser: Chrome, one profile per identity (personal browsing stays in Safari)
+
+[tasks."browser:dev"]
+description = "Open Chrome as your everyday profile, for every project's accounts (Cloudflare, GitHub, Fly…). Until it's done, also opens the Bitwarden extension's page and Chrome's password setting, and says the clicks that connect Bitwarden to NodeWarden."
+run         = "nu scripts/browser.nu dev"
 
 [tasks."browser:remy-sport"]
-description = "Open a separate Chrome profile \"Remy Sport\" (created the first time, with Chrome's own password saving off) at the official Bitwarden extension, and print the 4 clicks that connect it to NodeWarden so new logins save into Remy Sport/Social."
-shell       = "nu -c"
-quiet       = true
-run         = '''
-if ($env.NODEWARDEN_URL? | default "") == "" { print -e "  ✗ NodeWarden's address isn't set on this Mac: mise run setup"; exit 1 }
-let chrome = ($env.HOME | path join "Library/Application Support/Google/Chrome")
-let dir = ($chrome | path join "Remy Sport")
-if not ($dir | path exists) {
-  mkdir $dir
-  {profile: {name: "Remy Sport", password_manager_enabled: false}, credentials_enable_service: false, credentials_enable_autosignin: false} | to json | save ($dir | path join "Preferences")
-  print "  ✓ Chrome profile \"Remy Sport\" created (Chrome's own password saving off)"
-}
-^open -na "Google Chrome" --args "--profile-directory=Remy Sport" --no-first-run "https://chromewebstore.google.com/detail/bitwarden-password-manager/nngceckbapebfimnlniiiahkandclblb"
-print $"
-In the Chrome window that opened \(profile \"Remy Sport\"\):
-  1. Add to Chrome \(publisher: Bitwarden Inc.\), then pin the shield icon.
-  2. Open it. Under \"Logging in on\" pick Self-hosted, Server URL: ($env.NODEWARDEN_URL), Save.
-  3. Log in with your NodeWarden account.
-  4. Settings → Notifications: turn on \"Ask to add login\" and \"Ask to save and use passkeys\".
-Then sign in to each Remy Sport social site in this profile; when Bitwarden asks
-\"Save login?\", choose Select folder… → Remy Sport/Social, then Save."
-'''
+description = "Open Chrome as the separate \"Remy Sport\" profile (created the first time, Chrome's own password saving off), for the brand's own accounts; logins save into Remy Sport/Social. Until it's done, also opens the Bitwarden extension's page and says the clicks that connect it to NodeWarden."
+run         = "nu scripts/browser.nu remy-sport"
 
 # ── Self-test (local only: production, your keychain and real config untouched)
 

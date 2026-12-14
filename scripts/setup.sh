@@ -76,9 +76,7 @@ done
 if [ -n "$found" ]; then
   echo "  ✓ Bitwarden extension in: ${found#, }"
 else
-  echo "  – No browser on this Mac has the Bitwarden extension. To fill and save logins in Chrome:"
-  echo "    https://chromewebstore.google.com/detail/bitwarden-password-manager/nngceckbapebfimnlniiiahkandclblb (publisher: Bitwarden Inc.)"
-  echo "    (Safari's comes with the desktop app; Firefox: addons.mozilla.org → Bitwarden)"
+  echo "  – No browser on this Mac has the Bitwarden extension yet: see 3. below (mise run browser:dev)."
 fi
 
 cat <<EOF
@@ -90,5 +88,8 @@ cat <<EOF
      → Save → log in.
   2. Passkeys: open $url → Settings → add a passkey.
      Passkeys belong to an address, so add them again after any address change.
-  3. Remy Sport logins: mise run browser:remy-sport
+  3. Chrome, one profile per identity (each command opens Chrome as that profile
+     and says what's left there):
+       mise run browser:dev          every project's accounts
+       mise run browser:remy-sport   the Remy Sport brand's own accounts
 EOF
