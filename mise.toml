@@ -1,7 +1,11 @@
 # Repository-local tooling. Shared workflows are retired; see MISE-RETIREMENT.md.
 
+[settings]
+# Node comes from upstream's .node-version (what upstream builds/tests on),
+# so it tracks upstream automatically on every sync.
+idiomatic_version_file_enable_tools = ["node"]
+
 [tools]
-node                     = "latest"
 "npm:wrangler" = "latest"
 "npm:@bitwarden/cli"     = "latest"   # Bitwarden client
 "fnox" = "latest"
