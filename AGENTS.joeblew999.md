@@ -1,15 +1,21 @@
-# AGENTS.joeblew999.md — branch-local agent guide
+# AGENTS.joeblew999.md — fork agent guide
 
-Operational brief for any AI agent working on the `joeblew999` branch of `nodewarden`.
+Operational brief for any AI agent working on the `joeblew999/nodewarden` fork.
 
-**Project guidance:** follow upstream project instructions and this branch-local guide.
+**Project guidance:** follow upstream project instructions and this fork guide.
 The former shared mise library is retired; see [MISE-RETIREMENT.md](MISE-RETIREMENT.md).
+
+## Branches
+
+Single branch: `main` = upstream `shuaiplus/nodewarden` + this fork's additions
+(mise/fnox/bw tooling, D1 `database_id`). There is no separate mirror branch.
+To update: `git pull upstream main` (or GitHub's "Sync fork"), then push.
 
 ## What this repo is
 
 Bitwarden-compatible self-hosted server fork. Uses bw:* shared tasks for keychain ↔ NodeWarden sync. Deploy via 10-deploy + bw:bootstrap on a fresh machine.
 
-## Branch-local quirks
+## Fork quirks
 
 Only consumer that pulls bw:* + the only one needing npm:@bitwarden/cli pinned.
 
