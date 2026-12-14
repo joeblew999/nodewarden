@@ -2,7 +2,7 @@
 # here, run with `mise run <task>`. `mise tasks` lists them.
 #
 # Tasks that change production (deploy, deploy:rollback, db:restore,
-# secrets:rotate-jwt) ask "are you sure?" first. Without a terminal they
+# secrets:rotate-jwt, vault:setup, cleanup:old-vaults) ask "are you sure?" first. Without a terminal they
 # refuse to run unless given --yes, so a person always says yes to them.
 #
 # wrangler is the version pinned in package-lock.json (node_modules/.bin is
@@ -21,6 +21,9 @@ idiomatic_version_file_enable_tools = ["node"]
 _.path         = ["{{config_root}}/node_modules/.bin"]
 NODEWARDEN_URL = "https://nodewarden.gedw99.workers.dev"
 NODEWARDEN_DB  = "nodewarden-db"
+# Bitwarden CLI data for the NodeWarden account, kept apart from any other
+# Bitwarden login on this Mac. fnox uses the same place (profile "NodeWarden").
+NODEWARDEN_BW_DIR = "{{env.HOME}}/Library/Application Support/Bitwarden CLI NodeWarden"
 
 # ── Local ────────────────────────────────────────────────────────────────────
 
@@ -180,16 +183,16 @@ if "JWT_SECRET" in $names {
 '''
 
 [tasks."secrets:rotate-jwt"]
-description = "Generate a new random JWT_SECRET, keep a copy in the macOS keychain (fnox: NODEWARDEN_JWT_SECRET), then set it on the Worker. Signs every client out, and scheduled-backup settings (encrypted with this secret) must be re-saved by an admin afterwards."
+description = "Generate a new random JWT_SECRET, keep a copy in NodeWarden (NODEWARDEN_JWT_SECRET, folder Projects/nodewarden), then set it on the Worker. Open sessions refresh automatically; scheduled-backup settings (encrypted with this secret) must be re-saved by an admin afterwards. Needs vault:unlock."
 depends     = ["install"]
-confirm     = "Rotate JWT_SECRET? Every client is signed out and scheduled-backup settings must be re-saved."
+confirm     = "Rotate JWT_SECRET? Scheduled-backup settings must be re-saved afterwards."
 shell       = "nu -c"
 quiet       = true
 run         = '''
 let secret = (^openssl rand -base64 48 | str trim)
-$secret | ^fnox set -p keychain NODEWARDEN_JWT_SECRET
+with-env {VAULT_VALUE: $secret} { ^nu scripts/vault.nu set NODEWARDEN_JWT_SECRET }
 $secret | ^wrangler secret put JWT_SECRET
-print "  ✓ JWT_SECRET rotated; copy kept in the keychain as NODEWARDEN_JWT_SECRET"
+print "  ✓ JWT_SECRET rotated; copy kept in NodeWarden as NODEWARDEN_JWT_SECRET"
 '''
 
 # ── Cloudflare login ─────────────────────────────────────────────────────────
@@ -205,29 +208,6 @@ description = "Show which Cloudflare account wrangler is signed in to. Read-only
 depends     = ["install"]
 run         = "wrangler whoami"
 
-# ── Bitwarden CLI (whichever server `bw` is signed in to; see bw:status) ─────
-
-[tasks."bw:status"]
-description = "Show which server the Bitwarden CLI is signed in to (bitwarden.com or a self-hosted one), the account and the lock state. Shows no secrets."
-shell       = "nu -c"
-quiet       = true
-run         = "^bw status | from json | select serverUrl userEmail status lastSync? | print"
-
-[tasks."bw:unlock"]
-description = "Unlock the Bitwarden CLI vault (asks for your master password) and keep the session in the macOS keychain as BW_SESSION, where fnox and bw:list read it."
-raw         = true
-shell       = "nu -c"
-quiet       = true
-run         = '''
-let session = (^bw unlock --raw | str trim)
-$session | ^fnox set --global -p keychain BW_SESSION
-print "  ✓ unlocked; session kept in the keychain as BW_SESSION"
-'''
-
-[tasks."bw:list"]
-description = "List the vault's login items with their password lengths (never the values). Needs an unlocked session: mise run bw:unlock."
-run         = "nu scripts/bw-list.nu"
-
 # ── Upstream ─────────────────────────────────────────────────────────────────
 
 [tasks."upstream:sync"]
@@ -235,32 +215,112 @@ description  = "Merge the latest upstream (shuaiplus/nodewarden) main into this 
 run          = ["git fetch upstream --tags", "git merge --no-edit upstream/main"]
 depends_post = ["test"]
 
-# ── Vault: NodeWarden as the one password vault for every joeblew999 project ─
+# ── Vault: NodeWarden, the one password vault for every joeblew999 project ───
 # Each project lists the secrets it uses in its own fnox.toml and gets only
-# those. ~/.config/fnox/config.toml holds just the providers and the session.
+# those. Folders in NodeWarden: Shared, Projects/<repo>, Remy Sport/Dev,
+# Remy Sport/Social, Unused. All of it is in scripts/vault.nu; values are
+# never printed.
+
+[tasks."vault:setup"]
+description = "ONE-TIME MOVE: copy everything from bitwarden.com into NodeWarden (project secrets into their folders, website logins keep theirs, keychain-only project secrets too), switch every project's fnox.toml to NodeWarden (old files backed up), check every project, then sign the command line out of bitwarden.com. Asks for your NodeWarden sign-in; bitwarden.com itself is only read. Safe to re-run."
+confirm     = "Copy your vault from bitwarden.com into NodeWarden and switch every project over to it?"
+raw         = true
+run         = "nu scripts/vault.nu setup"
+
+[tasks."vault:plan"]
+description = "Show which NodeWarden folder each project secret goes in and which projects use it (names only). Read-only."
+run         = "nu scripts/vault.nu plan"
+
+[tasks."vault:preview"]
+description = "Show, as a diff, exactly how vault:setup will change every project's fnox.toml and the global fnox config. Changes nothing."
+run         = "nu scripts/vault.nu preview"
+
+[tasks."vault:unlock"]
+description = "Unlock NodeWarden for the command line and fnox (asks for your master password; signs in first if needed). The session stays in the macOS keychain until vault:lock."
+raw         = true
+run         = "nu scripts/vault.nu unlock"
+
+[tasks."vault:lock"]
+description = "Lock NodeWarden on this Mac: no project or task can read secrets until vault:unlock."
+run         = "nu scripts/vault.nu lock"
+
+[tasks."vault:status"]
+description = "Show the NodeWarden server, account and lock state on this Mac, and whether projects read from NodeWarden yet. Shows no secrets."
+run         = "nu scripts/vault.nu status"
+
+[tasks."vault:list"]
+description = "List NodeWarden's folders and the item names in each (never values). Needs vault:unlock."
+run         = "nu scripts/vault.nu list"
+
+[tasks."vault:set"]
+description = "Store or replace one secret in NodeWarden, in the folder of the project(s) that list it (asks for the value, hidden). Usage: mise run vault:set NAME [--folder 'Remy Sport/Dev']. Needs vault:unlock."
+usage       = '''
+arg "<name>" help="Secret name, as listed in a project's fnox.toml"
+flag "--folder <folder>" help="NodeWarden folder (only for a name no project lists)"
+'''
+raw         = true
+run         = 'nu scripts/vault.nu set "$usage_name" ${usage_folder:+--folder "$usage_folder"}'
 
 [tasks."vault:check"]
-description = "Check that every secret each joeblew999 project lists in its fnox.toml can actually be read. Reports readable/unreadable per project; values are never shown. Pass a project folder name to check just one. Takes a few minutes for all."
+description = "Check that every secret each joeblew999 project lists in its fnox.toml (profiles too) can be read. Readable/unreadable per project; values never shown. Pass a project folder name to check one."
 usage       = 'arg "[project]" help="Only check this project (folder name under joeblew999/)"'
+run         = 'nu scripts/vault.nu check $usage_project'
+
+# ── Browser: Remy Sport logins saved straight into NodeWarden ────────────────
+
+[tasks."browser:remy-sport"]
+description = "Open a separate Chrome profile \"Remy Sport\" (created the first time, with Chrome's own password saving off) at the official Bitwarden extension, and print the 4 clicks that connect it to NodeWarden so new logins save into Remy Sport/Social."
+shell       = "nu -c"
+quiet       = true
+run         = '''
+let chrome = ($env.HOME | path join "Library/Application Support/Google/Chrome")
+let dir = ($chrome | path join "Remy Sport")
+if not ($dir | path exists) {
+  mkdir $dir
+  {profile: {name: "Remy Sport", password_manager_enabled: false}, credentials_enable_service: false, credentials_enable_autosignin: false} | to json | save ($dir | path join "Preferences")
+  print "  ✓ Chrome profile \"Remy Sport\" created (Chrome's own password saving off)"
+}
+^open -na "Google Chrome" --args "--profile-directory=Remy Sport" --no-first-run "https://chromewebstore.google.com/detail/bitwarden-password-manager/nngceckbapebfimnlniiiahkandclblb"
+print $"
+In the Chrome window that opened \(profile \"Remy Sport\"\):
+  1. Add to Chrome \(publisher: Bitwarden Inc.\), then pin the shield icon.
+  2. Open it. Under \"Logging in on\" pick Self-hosted, Server URL: ($env.NODEWARDEN_URL), Save.
+  3. Log in with your NodeWarden account.
+  4. Settings → Notifications: turn on \"Ask to add login\" and \"Ask to save and use passkeys\".
+Then sign in to each Remy Sport social site in this profile; when Bitwarden asks
+\"Save login?\", choose Select folder… → Remy Sport/Social, then Save."
+'''
+
+# ── One-off cleanup (delete this task once it has run) ──────────────────────
+
+[tasks."cleanup:old-vaults"]
+description = "PERMANENTLY delete the joeblew999/vault GitHub repo, and move the local vault/, orangevault/ and orangevault-admin/ folders to the Trash (recoverable until you empty it). The nested nodewarden clone's work is already saved as branch backup/vault-nested-clone-2026-12-14."
+confirm     = "Delete the joeblew999/vault GitHub repo and move the vault, orangevault and orangevault-admin folders to the Trash?"
+raw         = true
 shell       = "nu -c"
 quiet       = true
 run         = '''
 let root = ($env.HOME | path join "workspace/go/src/github.com/joeblew999")
-let only = ($env.usage_project? | default "")
-let files = (ls -a $root | where type == dir | get name | each {|d| $d | path join "fnox.toml" } | where {|f| $f | path exists } | sort)
-mut bad = 0
-for f in $files {
-  let dir = ($f | path dirname)
-  let project = ($dir | path basename)
-  if $only != "" and $project != $only { continue }
-  let names = (open $f | get -o secrets | default {} | columns)
-  let failed = ($names | where {|n| (do { cd $dir; ^fnox get $n | complete } | get exit_code) != 0 })
-  if ($failed | is-empty) {
-    print $"  ✓ ($project): all ($names | length) readable"
-  } else {
-    print -e $"  ✗ ($project): cannot read ($failed | str join ', ')"
-    $bad += 1
+print "→ GitHub repo joeblew999/vault"
+try { ^gh repo delete joeblew999/vault --yes; print "  ✓ deleted" } catch { print -e "  ✗ not deleted (already gone, or see the message above)" }
+for name in [vault orangevault orangevault-admin] {
+  let src = ($root | path join $name)
+  if ($src | path exists) {
+    let dst = ($env.HOME | path join ".Trash" $"($name)-(date now | format date '%Y-%m-%d-%H%M%S')")
+    mv $src $dst
+    print $"  ✓ ($name)/ moved to the Trash"
   }
 }
-if $bad > 0 { exit 1 }
 '''
+
+# ── Self-test (local only: production, your keychain and real config untouched)
+
+[tasks."selftest:server"]
+description = "Run a throwaway local NodeWarden on 127.0.0.1:PORT with its own empty data (.wrangler/selftest/PORT), for vault:selftest. Production is not touched."
+hide        = true
+usage       = 'arg "<port>"'
+run         = 'wrangler dev -c wrangler.toml --ip 127.0.0.1 --local-protocol https --port "$usage_port" --persist-to ".wrangler/selftest/$usage_port" --inspector-port "$((usage_port - 30000))" --var JWT_SECRET:selftest-only-jwt-secret-0123456789abcdef0123456789 --show-interactive-dev-session=false'
+
+[tasks."vault:selftest"]
+description = "Rehearse vault:setup end to end against two throwaway local NodeWarden servers (selftest:server 47871 and 47872, one account each: selftest@example.com) with fake secrets, a test fnox config and a test keychain service. Nothing real is read or changed."
+run         = "nu scripts/vault-selftest.nu"

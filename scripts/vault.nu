@@ -1,0 +1,563 @@
+#!/usr/bin/env nu
+# NodeWarden: the one password vault for every joeblew999 project.
+# Run only through the mise tasks (`mise tasks | grep vault:`).
+# Secret values are never printed: only names, folders and counts.
+#
+# Folders in NodeWarden:
+#   Shared              secrets used by more than one project
+#   Projects/<repo>     secrets used by one project
+#   Remy Sport/Dev      secrets used only by remy-* projects
+#   Remy Sport/Social   social media logins, saved from the browser
+#   Unused              old fnox secrets that no project lists any more
+#   (anything else)     website logins keep the folder they had
+#
+# Each project's fnox.toml reads shared secrets through the global "shared"
+# provider (~/.config/fnox/config.toml) and its own through a "project"
+# provider pointing at its folder. A project gets only what it lists.
+
+const SHARED = "Shared"
+const UNUSED = "Unused"
+const PROJECTS = "Projects"
+const REMY = "Remy Sport"
+const REMY_DEV = "Remy Sport/Dev"
+const REMY_SOCIAL = "Remy Sport/Social"
+const OLD_FOLDER = "fnox-secrets"            # the bitwarden.com folder fnox used before
+const KEEP_IN_KEYCHAIN = ["BW_SESSION"]      # the vault session itself can't live in the vault
+const RETIRED = ["vault" "orangevault" "orangevault-admin"]
+const PROFILE = "NodeWarden"                 # fnox bw profile: "<config dir>/Bitwarden CLI NodeWarden"
+
+def projects-root [] { $env.VAULT_PROJECTS_ROOT? | default ($env.HOME | path join "workspace/go/src/github.com/joeblew999") }
+def fnox-dir [] { $env.FNOX_CONFIG_DIR? | default ($env.HOME | path join ".config/fnox") }
+def global-config [] { fnox-dir | path join "config.toml" }
+def target-dir [] { $env.NODEWARDEN_BW_DIR }
+def source-dir [] { $env.VAULT_SOURCE_DIR? | default ($env.HOME | path join "Library/Application Support/Bitwarden CLI") }
+def keychain-service [] { open (global-config) | get -o providers.keychain.service | default "fnox" }
+
+# ── Reading the projects ─────────────────────────────────────────────────────
+
+def is-record [v: any] { ($v | describe) starts-with "record" }
+
+# vault: read from NodeWarden. keychain: still in the macOS keychain (moves to
+# NodeWarden). keep: stays in the keychain. other: another store; left alone.
+def spec-kind [spec: any, provs: record] {
+  if not (is-record $spec) { return "other" }
+  let cols = ($spec | columns)
+  if ("keychain" in $cols) and ("provider" not-in $cols) { return "keychain" }
+  let p = ($spec | get -o provider)
+  if $p == null { return "other" }
+  let t = ($provs | get -o $p | get -o type)
+  if $t == "bitwarden" { "vault" } else if $t == "keychain" { "keychain" } else { "other" }
+}
+
+def spec-item [key: string, spec: any] {
+  if (is-record $spec) { $spec | get -o value | default ($spec | get -o keychain) | default $key } else { $key }
+}
+
+def secrets-of [s: any, profile: string] {
+  if not (is-record $s) { return [] }
+  $s | transpose key spec | each {|e| $e | insert profile $profile }
+}
+
+def project-dirs [] {
+  ls -a (projects-root) | where type == dir | get name | sort | where {|d|
+    ($d | path join "fnox.toml" | path exists) and (($d | path basename) not-in $RETIRED)
+  }
+}
+
+# Every secret entry of every project: repo, profile, key, item, kind.
+def entries [] {
+  let gprovs = (open (global-config) | get -o providers | default {})
+  project-dirs | each {|d|
+    let repo = ($d | path basename)
+    let cfg = (try { open ($d | path join "fnox.toml") } catch { print -e $"  ! ($repo)/fnox.toml does not parse; skipped"; {} })
+    let provs = ($gprovs | merge ($cfg | get -o providers | default {}))
+    let top = (secrets-of ($cfg | get -o secrets) "")
+    let profs = ($cfg | get -o profiles | default {} | transpose name body | each {|p| secrets-of ($p.body | get -o secrets) $p.name } | flatten)
+    $top | append $profs | each {|e|
+      let item = (spec-item $e.key $e.spec)
+      let kind = (spec-kind $e.spec $provs)
+      {repo: $repo, profile: $e.profile, key: $e.key, item: $item,
+       kind: (if $item in $KEEP_IN_KEYCHAIN { "keep" } else { $kind })}
+    }
+  } | flatten
+}
+
+def folder-for [repos: list<string>] {
+  if ($repos | all {|r| $r starts-with "remy-" }) { $REMY_DEV } else if ($repos | length) == 1 { $"($PROJECTS)/($repos | first)" } else { $SHARED }
+}
+
+def project-folder [repo: string] {
+  if ($repo starts-with "remy-") { $REMY_DEV } else { $"($PROJECTS)/($repo)" }
+}
+
+# Where each secret the projects use lives in NodeWarden.
+def make-plan [] {
+  entries | where kind in ["vault" "keychain"] | group-by item | transpose item rows | each {|g|
+    let repos = ($g.rows | get repo | uniq | sort)
+    {item: $g.item, folder: (folder-for $repos), repos: $repos}
+  } | sort-by folder item
+}
+
+def folder-of [plan: list, item: string] { $plan | where item == $item | get -o 0.folder }
+
+# ── Rewriting fnox.toml files ────────────────────────────────────────────────
+
+def provider-block [folder: string] {
+  [
+    "[providers.project]"
+    $"# This project's own secrets: the \"($folder)\" folder in NodeWarden."
+    'type    = "bitwarden"'
+    $"profile = \"($PROFILE)\""
+    $"folder  = \"($folder)\""
+    ""
+  ]
+}
+
+def rewrite-project [text: string, repo: string, plan: list, provs: record] {
+  mut out = []
+  mut section = ""
+  mut dropping = false
+  mut uses_project = false
+  for line in ($text | lines) {
+    let h = ($line | parse -r '^\s*\[(?<name>[^\]]+)\]')
+    if ($h | is-not-empty) {
+      $section = ($h | first | get name | str trim)
+      $dropping = ($section == "providers.bitwarden")
+      if not $dropping { $out = ($out | append $line) }
+      continue
+    }
+    if $dropping {
+      if ($line =~ '^\s*[a-z_]+\s*=') { continue }
+      $dropping = false
+    }
+    if ($section == "secrets") or ($section =~ '^profiles\.[^.]+\.secrets$') {
+      let m = ($line | parse -r '^(?<pre>\s*(?<key>[A-Za-z0-9_]+)\s*=\s*)\{(?<body>.*)\}(?<post>\s*(#.*)?)$')
+      if ($m | is-not-empty) {
+        let m = ($m | first)
+        let spec = (try { $"x = {($m.body)}" | from toml | get x } catch { null })
+        let kind = (spec-kind $spec $provs)
+        let item = (spec-item $m.key $spec)
+        if ($kind in ["vault" "keychain"]) and ($item not-in $KEEP_IN_KEYCHAIN) {
+          let p = if (folder-of $plan $item) == $SHARED { "shared" } else { "project" }
+          if $p == "project" { $uses_project = true }
+          let body = if "provider" in ($spec | columns) {
+            $m.body | str replace -r 'provider\s*=\s*"[^"]*"' $"provider = \"($p)\""
+          } else {
+            $m.body | str replace -r 'keychain\s*=\s*' $"provider = \"($p)\", value = "
+          }
+          $out = ($out | append $"($m.pre){($body)}($m.post)")
+          continue
+        }
+      }
+    }
+    $out = ($out | append $line)
+  }
+  if $uses_project {
+    let block = (provider-block (project-folder $repo))
+    let have = ($out | enumerate | where {|r| $r.item =~ '^\s*\[providers\.project\]' } | get -o 0.index)
+    if $have != null {
+      let rest = ($out | skip ($have + 1))
+      let n = ($rest | take while {|l| not ($l =~ '^\s*\[') and ($l | str trim | is-not-empty) } | length)
+      $out = ($out | take $have | append ($block | drop 1) | append ($rest | skip $n))
+    } else {
+      let first = ($out | enumerate | where {|r| $r.item =~ '^\s*\[(secrets|profiles\.)' } | get -o 0.index)
+      # Keep a comment paragraph that introduces that section attached to it
+      # (unless the paragraph is the file's own header at the top).
+      let at = if $first == null { null } else {
+        let above = ($out | first $first | reverse | take while {|l| $l =~ '^\s*#' } | length)
+        if $above > 0 and $above < $first { $first - $above } else { $first }
+      }
+      $out = if $at == null { $out | append "" | append $block } else { $out | take $at | append $block | append ($out | skip $at) }
+    }
+  }
+  ($out | str join "\n") + "\n"
+}
+
+def rewrite-global [text: string] {
+  if ($text =~ '(?m)^\s*\[providers\.shared\]') { return $text }
+  let block = [
+    "# NodeWarden (bw profile \"NodeWarden\"): secrets used by several projects."
+    "# Each project reads its own folder through a \"project\" provider in its fnox.toml."
+    "[providers.shared]"
+    'type    = "bitwarden"'
+    $"profile = \"($PROFILE)\""
+    $"folder  = \"($SHARED)\""
+  ]
+  mut out = []
+  mut dropping = false
+  mut placed = false
+  for line in ($text | lines) {
+    if ($line =~ '^\s*\[providers\.bitwarden\]') {
+      $dropping = true
+      $placed = true
+      $out = ($out | append $block)
+      continue
+    }
+    if $dropping {
+      if ($line =~ '^\s*[a-z_]+\s*=') { continue }
+      $dropping = false
+    }
+    $out = ($out | append $line)
+  }
+  if not $placed { $out = ($out | append "" | append $block) }
+  ($out | str join "\n") + "\n"
+}
+
+# Every file the switch to NodeWarden changes: {path, old, new}.
+def planned-changes [plan: list] {
+  let gpath = (global-config)
+  let gprovs = (open $gpath | get -o providers | default {})
+  let repos = ($plan | get repos | flatten | uniq | sort)
+  let projects = ($repos | each {|repo|
+    let f = (projects-root | path join $repo "fnox.toml")
+    let text = (open --raw $f)
+    let provs = ($gprovs | merge (open $f | get -o providers | default {}))
+    {path: $f, old: $text, new: (rewrite-project $text $repo $plan $provs)}
+  })
+  let gtext = (open --raw $gpath)
+  $projects | append {path: $gpath, old: $gtext, new: (rewrite-global $gtext)} | where {|c| $c.old != $c.new }
+}
+
+def short [p: string] { $p | str replace $env.HOME "~" }
+
+# ── Bitwarden CLI helpers (one data dir per account) ─────────────────────────
+
+def --wrapped bwx [dir: string, session: string, ...args: string] {
+  with-env {BITWARDENCLI_APPDATA_DIR: $dir, BW_SESSION: $session, BW_NOINTERACTION: "true"} { ^bw ...$args }
+}
+
+# Pipes input to bw; returns {stdout, stderr, exit_code}. stdout is never printed.
+def --wrapped bwx-in [dir: string, session: string, ...args: string] {
+  let input = $in
+  with-env {BITWARDENCLI_APPDATA_DIR: $dir, BW_SESSION: $session, BW_NOINTERACTION: "true"} { $input | ^bw ...$args | complete }
+}
+
+# bw leaves out empty fields (no folder, no organization) on some items.
+def --wrapped items-of [dir: string, session: string, ...args: string] {
+  bwx $dir $session list items ...$args | from json | each {|i| $i | upsert organizationId ($i.organizationId? | default null) | upsert folderId ($i.folderId? | default null) }
+}
+
+def status-of [dir: string, session: string] {
+  with-env {BITWARDENCLI_APPDATA_DIR: $dir, BW_SESSION: $session} { ^bw status | from json }
+}
+
+def keychain-session [] {
+  do -i { ^fnox get BW_SESSION } | complete | get stdout | str trim
+}
+
+def same-url [a: any, b: string] { ($a | default "" | str trim -r -c "/") == ($b | str trim -r -c "/") }
+
+# A session for the account in `dir`: the keychain one if it fits, else sign in / unlock.
+def open-session [dir: string, label: string, url: any, preset: any] {
+  mkdir $dir
+  if ($preset | is-not-empty) and ((status-of $dir $preset).status == "unlocked") { return $preset }
+  let st = (status-of $dir "")
+  if $st.status == "unauthenticated" {
+    if $url == null { error make {msg: $"($label): the Bitwarden CLI is not signed in on this Mac, so nothing can be copied from it."} }
+    with-env {BITWARDENCLI_APPDATA_DIR: $dir} { ^bw config server $url | ignore }
+    print $"  Sign in to ($label) at ($url) \(email, master password, then your 2FA code\):"
+    let r = (with-env {BITWARDENCLI_APPDATA_DIR: $dir} { ^bw login --raw | complete })
+    if $r.exit_code != 0 {
+      error make {msg: $"($label) sign-in failed. No account yet? Create it at ($url) first, then run this again."}
+    }
+    return ($r.stdout | str trim)
+  }
+  if $url != null and not (same-url $st.serverUrl $url) {
+    error make {msg: $"($label): this Bitwarden CLI data folder is signed in to ($st.serverUrl), not ($url)."}
+  }
+  let cached = (keychain-session)
+  if ($cached | is-not-empty) and ((status-of $dir $cached).status == "unlocked") { return $cached }
+  print $"  Unlock ($label) \(($st.userEmail)\) with its master password:"
+  let r = (with-env {BITWARDENCLI_APPDATA_DIR: $dir} { ^bw unlock --raw | complete })
+  if $r.exit_code != 0 { error make {msg: $"($label): not unlocked"} }
+  $r.stdout | str trim
+}
+
+# The unlocked NodeWarden session from the keychain, or a clear error.
+def session-or-fail [] {
+  let s = (keychain-session)
+  if ($s | is-empty) or ((status-of (target-dir) $s).status != "unlocked") {
+    error make {msg: "NodeWarden is locked on this Mac: mise run vault:unlock"}
+  }
+  $s
+}
+
+def switched [] { (open --raw (global-config)) =~ '(?m)^\s*\[providers\.shared\]' }
+
+# Creates any missing folder (parents first); returns table name, id.
+def ensure-folders [dir: string, session: string, names: list] {
+  let wanted = ($names | where {|n| $n != null } | each {|f|
+    let parts = ($f | split row "/")
+    1..($parts | length) | each {|n| $parts | first $n | str join "/" }
+  } | flatten | uniq | sort-by {|f| $f | split row "/" | length })
+  mut have = (bwx $dir $session list folders | from json | where id != null | select name id)
+  for f in $wanted {
+    if ($have | where name == $f | is-empty) {
+      let r = ({name: $f} | to json -r | encode base64 | bwx-in $dir $session create folder)
+      if $r.exit_code != 0 { error make {msg: $"could not create folder ($f): ($r.stderr | str trim)"} }
+      $have = ($have | append {name: $f, id: ($r.stdout | from json | get id)})
+      print $"    + folder ($f)"
+    }
+  }
+  $have
+}
+
+def folder-id [folders: list, name: any] {
+  if $name == null { null } else { $folders | where name == $name | get 0.id }
+}
+
+def login-item [name: string, value: string, folder_id: string] {
+  {type: 1, name: $name, notes: null, favorite: false, reprompt: 0, fields: [], folderId: $folder_id,
+   login: {username: null, password: $value, totp: null, uris: []}}
+}
+
+# Values fnox kept in the macOS keychain (service "fnox"), read through fnox itself
+# so macOS doesn't ask about another program. Returns table item, value.
+def keychain-values [names: list<string>] {
+  if ($names | is-empty) { return [] }
+  let dir = (mktemp -d)
+  let secrets = ($names | reduce -f {} {|n, acc| $acc | upsert $n {provider: "kc", value: $n} })
+  {providers: {kc: {type: "keychain", service: (keychain-service)}}, secrets: $secrets} | to toml | save ($dir | path join "fnox.toml")
+  let found = ($names | each {|n|
+    let r = (do { cd $dir; ^fnox --no-daemon get $n } | complete)
+    if $r.exit_code == 0 { {item: $n, value: ($r.stdout | str replace -r '\n$' '')} } else { null }
+  } | compact)
+  rm -rf $dir
+  $found
+}
+
+def check-all [only: any] {
+  project-dirs | each {|d|
+    let repo = ($d | path basename)
+    if $only != null and $repo != $only { return null }
+    let cfg = (try { open ($d | path join "fnox.toml") } catch { {} })
+    let top = ($cfg | get -o secrets | default {} | columns | each {|k| {profile: null, key: $k} })
+    let profs = ($cfg | get -o profiles | default {} | transpose name body | each {|p|
+      $p.body | get -o secrets | default {} | columns | each {|k| {profile: $p.name, key: $k} }
+    } | flatten)
+    let all = ($top | append $profs)
+    let failed = ($all | where {|e|
+      let r = (do { cd $d; if $e.profile == null { ^fnox get $e.key } else { ^fnox -P $e.profile get $e.key } } | complete)
+      $r.exit_code != 0
+    } | each {|e| if $e.profile == null { $e.key } else { $"($e.profile)/($e.key)" } })
+    {repo: $repo, total: ($all | length), failed: $failed}
+  } | compact
+}
+
+def print-check [res: list] {
+  for r in $res {
+    if ($r.failed | is-empty) { print $"  ✓ ($r.repo): all ($r.total) readable" } else { print $"  ✗ ($r.repo): cannot read ($r.failed | str join ', ')" }
+  }
+}
+
+# ── Commands ─────────────────────────────────────────────────────────────────
+
+def main [] { print "Use the mise tasks: mise tasks | grep vault:" }
+
+# Where every secret the projects use goes in NodeWarden (names only).
+def "main plan" [] {
+  let plan = (make-plan)
+  for g in ($plan | group-by folder | transpose folder rows) {
+    print $"($g.folder)  \(($g.rows | length)\)"
+    for r in $g.rows { print $"    ($r.item)  ← ($r.repos | str join ', ')" }
+  }
+  let other = (entries | where kind in ["keep" "other"])
+  if ($other | is-not-empty) {
+    print "Not in NodeWarden (on purpose):"
+    for e in $other { print $"    ($e.item)  \(($e.repo): (if $e.kind == 'keep' { 'stays in the keychain' } else { 'another secret store' })\)" }
+  }
+}
+
+# How setup will change every fnox.toml, shown as a diff. Changes nothing.
+def "main preview" [] {
+  let tmp = (mktemp -d)
+  let changes = (planned-changes (make-plan))
+  for c in $changes {
+    $c.old | save -f ($tmp | path join "before")
+    $c.new | save -f ($tmp | path join "after")
+    print $"── (short $c.path)"
+    print (^diff -U1 ($tmp | path join "before") ($tmp | path join "after") | complete | get stdout | lines | skip 2 | str join "\n")
+  }
+  rm -rf $tmp
+  if ($changes | is-empty) { print "Nothing to change: every project already reads from NodeWarden." }
+}
+
+# The one-time move from bitwarden.com into NodeWarden, then the switch-over.
+def "main setup" [] {
+  let plan = (make-plan)
+  let src_dir = (source-dir)
+  let dst_dir = (target-dir)
+  print $"── 1/6 ($plan | length) secrets are listed by your projects \(mise run vault:plan shows where each goes\)"
+
+  print "── 2/6 Sign in"
+  let dst = (open-session $dst_dir "NodeWarden" $env.NODEWARDEN_URL ($env.VAULT_TARGET_SESSION? | default ""))
+  print "  ✓ NodeWarden unlocked"
+  let src_st = (status-of $src_dir "")
+  let have_src = ($src_st.status != "unauthenticated") and not (same-url $src_st.serverUrl $env.NODEWARDEN_URL)
+  let src = if $have_src { open-session $src_dir "bitwarden.com (the old vault)" null ($env.VAULT_SOURCE_SESSION? | default "") } else { "" }
+  if $have_src { print "  ✓ bitwarden.com unlocked (read only: nothing there is changed)" } else { print "  - bitwarden.com: not signed in on this Mac; nothing to copy from it" }
+
+  print "── 3/6 Copy into NodeWarden"
+  bwx $dst_dir $dst sync | ignore
+  let src_items = if $have_src { bwx $src_dir $src sync | ignore; items-of $src_dir $src } else { [] }
+  let src_folders = if $have_src { bwx $src_dir $src list folders | from json | where id != null | select id name } else { [] }
+  let personal = ($src_items | where organizationId == null)
+  let org_count = (($src_items | length) - ($personal | length))
+  let old_id = ($src_folders | where name == $OLD_FOLDER | get -o 0.id)
+  # A secret the projects use is taken once: from fnox-secrets if it is there, else from wherever it is.
+  let chosen = ($plan | each {|r|
+    let c = ($personal | where name == $r.item)
+    let pick = ($c | where folderId == $old_id | append ($c | where folderId != $old_id) | get -o 0.id)
+    if $pick == null { null } else { {id: $pick, folder: $r.folder} }
+  } | compact)
+  let placed = ($personal | where name not-in $KEEP_IN_KEYCHAIN | each {|si|
+    let from = ($src_folders | where id == $si.folderId | get -o 0.name)
+    let pick = ($chosen | where id == $si.id | get -o 0.folder)
+    let folder = if $pick != null { $pick } else if $from == $OLD_FOLDER { $UNUSED } else { $from }
+    {item: $si, folder: $folder}
+  })
+  let folders = (ensure-folders $dst_dir $dst ($placed | get -o folder | default [] | append ($plan | get folder) | append [$SHARED $REMY_DEV $REMY_SOCIAL]))
+  let existing = (items-of $dst_dir $dst | each {|i| $"($i.folderId)|($i.name)|($i.type)" })
+  let drop_cols = [id organizationId collectionIds folderId revisionDate creationDate deletedDate object attachments passwordHistory]
+  mut have = $existing
+  mut created = 0
+  mut skipped = 0
+  mut failed = []
+  mut passkeys = []
+  mut attachments = []
+  for p in $placed {
+    let si = $p.item
+    let fid = (folder-id $folders $p.folder)
+    let key = $"($fid)|($si.name)|($si.type)"
+    if $key in $have { $skipped += 1; continue }
+    let clean = ($si | reject ...($drop_cols | where {|c| $c in ($si | columns) }) | insert folderId $fid)
+    let clean = if (is-record ($clean | get -o login)) {
+      $clean | update login ($clean.login | reject ...([fido2Credentials passwordRevisionDate] | where {|c| $c in ($clean.login | columns) }))
+    } else { $clean }
+    let r = ($clean | to json -r | encode base64 | bwx-in $dst_dir $dst create item)
+    if $r.exit_code != 0 { $failed = ($failed | append {name: $si.name, why: ($r.stderr | str trim | lines | first)}); continue }
+    $created += 1
+    $have = ($have | append $key)
+    if ($si | get -o login.fido2Credentials | default [] | is-not-empty) { $passkeys = ($passkeys | append $si.name) }
+    if ($si | get -o attachments | default [] | is-not-empty) { $attachments = ($attachments | append $si.name) }
+    if ($created mod 25) == 0 { print $"    … ($created) copied" }
+  }
+  print $"  ✓ ($created) items copied, ($skipped) already there"
+
+  # Secrets the projects use that were only in the macOS keychain.
+  let now = (items-of $dst_dir $dst | select name folderId)
+  let absent = ($plan | where {|r| $now | where name == $r.item and folderId == (folder-id $folders $r.folder) | is-empty })
+  let from_kc = (keychain-values ($absent | get item))
+  for k in $from_kc {
+    let fid = (folder-id $folders (folder-of $plan $k.item))
+    let r = (login-item $k.item $k.value $fid | to json -r | encode base64 | bwx-in $dst_dir $dst create item)
+    if $r.exit_code != 0 { $failed = ($failed | append {name: $k.item, why: ($r.stderr | str trim | lines | first)}) } else { $created += 1 }
+  }
+  if ($from_kc | is-not-empty) { print $"  ✓ ($from_kc | length) more copied from the macOS keychain" }
+  let missing = ($absent | where item not-in ($from_kc | get -o item | default []))
+
+  print "── 4/6 Switch every project to NodeWarden"
+  let stamp = (date now | format date "%Y-%m-%d-%H%M%S")
+  let backup = (fnox-dir | path join "backups" $stamp)
+  mkdir $backup
+  for c in (planned-changes $plan) {
+    let name = if $c.path == (global-config) { "global-config.toml" } else { $"($c.path | path dirname | path basename).fnox.toml" }
+    $c.old | save -f ($backup | path join $name)
+    $c.new | save -f $c.path
+    print $"    ✓ (short $c.path)"
+  }
+  $dst | ^fnox set --global -p keychain BW_SESSION | ignore
+  do -i { ^fnox daemon clear } | complete | ignore
+  print $"  ✓ NodeWarden session kept in the keychain; old files saved in (short $backup)"
+
+  print "── 5/6 Check every project"
+  let res = (check-all null)
+  print-check $res
+
+  print "── 6/6 Finish"
+  if $have_src and ($failed | is-empty) {
+    with-env {BITWARDENCLI_APPDATA_DIR: $src_dir} { ^bw logout | complete | ignore }
+    print "  ✓ the command line is signed out of bitwarden.com (your account and items there are untouched)"
+  }
+  print ""
+  print "Summary"
+  print $"  copied: ($created)   already there: ($skipped)   failed: ($failed | length)"
+  if $org_count > 0 { print $"  ! ($org_count) items in bitwarden.com shared organizations were not copied \(NodeWarden has no organizations\)" }
+  for f in $failed { print $"  ✗ ($f.name): ($f.why)" }
+  if ($passkeys | is-not-empty) { print $"  ! passkeys can't be copied; add them again on these sites: ($passkeys | str join ', ')" }
+  if ($attachments | is-not-empty) { print $"  ! file attachments were not copied: ($attachments | str join ', ')" }
+  if ($missing | is-not-empty) {
+    print "  ! these secrets exist nowhere yet (not in bitwarden.com, not in the keychain). Add each once:"
+    for m in $missing { print $"      mise run vault:set ($m.item)      \(used by ($m.repos | str join ', ')\)" }
+  }
+  if ($failed | is-not-empty) { exit 1 }
+}
+
+# Unlock NodeWarden for the command line and fnox (session kept in the keychain).
+def "main unlock" [] {
+  if not (switched) { error make {msg: "Projects still read from bitwarden.com. Run mise run vault:setup first: it unlocks NodeWarden as part of the move."} }
+  let s = (open-session (target-dir) "NodeWarden" $env.NODEWARDEN_URL ($env.VAULT_TARGET_SESSION? | default ""))
+  $s | ^fnox set --global -p keychain BW_SESSION | ignore
+  do -i { ^fnox daemon clear } | complete | ignore
+  print "  ✓ NodeWarden unlocked; session kept in the keychain until mise run vault:lock"
+}
+
+def "main lock" [] {
+  with-env {BITWARDENCLI_APPDATA_DIR: (target-dir)} { ^bw lock | complete | ignore }
+  do -i { ^fnox daemon clear } | complete | ignore
+  print "  ✓ NodeWarden locked; nothing can read secrets until mise run vault:unlock"
+}
+
+def "main status" [] {
+  let st = (status-of (target-dir) (keychain-session))
+  print $"  server:   ($st | get -o serverUrl | default 'not set yet')"
+  print $"  account:  ($st | get -o userEmail | default 'not signed in')"
+  print $"  state:    ($st.status)"
+  print $"  projects: (if (switched) { 'read from NodeWarden' } else { 'still read from bitwarden.com (run mise run vault:setup)' })"
+}
+
+# Folders and item names in NodeWarden, never values.
+def "main list" [] {
+  let s = (session-or-fail)
+  let folders = (bwx (target-dir) $s list folders | from json)
+  let items = (items-of (target-dir) $s)
+  for f in ($folders | sort-by name) {
+    let names = ($items | where folderId == $f.id | get name | sort)
+    print $"($f.name)  \(($names | length)\)"
+    for n in $names { print $"    ($n)" }
+  }
+}
+
+# Store or replace one secret in its project's folder. Asks for the value, hidden
+# (or takes it from VAULT_VALUE when another task supplies it).
+def "main set" [name: string, --folder: string] {
+  let s = (session-or-fail)
+  let dir = (target-dir)
+  let folder = if $folder != null { $folder } else { folder-of (make-plan) $name }
+  if $folder == null { error make {msg: $"($name) is not listed in any project's fnox.toml. List it there first, or pass --folder."} }
+  let folders = (ensure-folders $dir $s [$folder])
+  let fid = (folder-id $folders $folder)
+  let value = if ($env.VAULT_VALUE? | is-not-empty) { $env.VAULT_VALUE } else {
+    let v = (input -s $"Value for ($name) \(goes in \"($folder)\"\): ")
+    print ""
+    $v
+  }
+  if ($value | is-empty) { error make {msg: "empty value: nothing stored"} }
+  let found = (items-of $dir $s --folderid $fid | where name == $name)
+  let r = if ($found | is-empty) {
+    login-item $name $value $fid | to json -r | encode base64 | bwx-in $dir $s create item
+  } else {
+    let si = ($found | first)
+    let login = ($si | get -o login | default {username: null, totp: null, uris: []})
+    $si | upsert login ($login | upsert password $value) | to json -r | encode base64 | bwx-in $dir $s edit item $si.id
+  }
+  if $r.exit_code != 0 { error make {msg: $"($name) not stored: ($r.stderr | str trim)"} }
+  do -i { ^fnox daemon clear } | complete | ignore
+  print $"  ✓ ($name) stored in NodeWarden \"($folder)\""
+}
+
+def "main check" [project?: string] {
+  let res = (check-all $project)
+  print-check $res
+  if ($res | any {|r| $r.failed | is-not-empty }) { exit 1 }
+}

@@ -11,21 +11,35 @@ through `mise run <task>`. Never call `wrangler`, `npm`, `npx`, `node`, `bw`,
 `mise tasks` lists the tasks; each description says what it touches.
 Claude Code enforces this with deny rules in `.claude/settings.json`.
 
-Tasks that change production (`deploy`, `deploy:rollback`, `db:restore`,
-`secrets:rotate-jwt`) ask for confirmation and refuse to
-run without a terminal unless given `--yes`. Agents never pass `--yes`: a
+Tasks that change production or delete things (`deploy`, `deploy:rollback`,
+`db:restore`, `secrets:rotate-jwt`, `vault:setup`, `cleanup:old-vaults`) ask
+for confirmation and refuse to run without a terminal unless given `--yes`. Agents never pass `--yes`: a
 person runs these. Everything else is safe for an agent to run.
 
 ## The one vault for every joeblew999 project
 
 NodeWarden is the single password vault for all joeblew999 projects; this repo
-holds the server and the tooling. Secrets are scoped per project: each
-project's own `fnox.toml` lists the secrets it uses, and it gets only those.
-`~/.config/fnox/config.toml` holds just the providers and `BW_SESSION` (the
-full old list is in `config.toml.backup-2026-12-14`). Shared secrets (the
-Cloudflare token, GitHub token, …) exist once and are listed by each project
-that uses them. `mise run vault:check` confirms every project can read what it
-lists. Never add secrets back to the global config.
+holds the server and the tooling (`scripts/vault.nu`, `vault:*` tasks).
+Secrets are scoped per project: each project's own `fnox.toml` lists the
+secrets it uses, and it gets only those. Folders in NodeWarden:
+
+| Folder | Holds |
+|---|---|
+| `Shared` | secrets several projects use (Cloudflare, GitHub tokens, …) |
+| `Projects/<repo>` | secrets one project uses |
+| `Remy Sport/Dev` | secrets only `remy-*` projects use |
+| `Remy Sport/Social` | social media logins, saved from the "Remy Sport" Chrome profile |
+| `Unused` | old fnox secrets no project lists |
+
+A project's `fnox.toml` reads `Shared` through the global `shared` provider
+and its own folder through a `project` provider (bw profile `NodeWarden`).
+`~/.config/fnox/config.toml` holds only providers and `BW_SESSION`; never add
+secrets back to it. `vault:plan` shows where each secret goes, `vault:check`
+confirms every project can read what it lists, `vault:set NAME` adds a value,
+`vault:list` shows names only. `vault:selftest` rehearses `vault:setup`
+against two throwaway local servers (`selftest:server 47871` / `47872`).
+NodeWarden has no organizations, so sharing a folder with another person needs
+a second account and a copy, not a shared collection.
 
 If a needed operation has no task, add one to `mise.toml` (clear name, a
 description that says what it touches, `confirm` if it changes production)
@@ -34,7 +48,7 @@ rather than running the command by hand.
 ## Branches
 
 One branch: `main` = upstream `shuaiplus/nodewarden` + this fork's additions
-(`mise.toml`, `fnox.toml`, `scripts/bw-list.nu`, this file, `CLAUDE.md`,
+(`mise.toml`, `fnox.toml`, `scripts/vault*.nu`, this file, `CLAUDE.md`,
 `.claude/settings.json`, the D1 `database_id` in `wrangler.toml`).
 Update with `mise run upstream:sync`, then push.
 
