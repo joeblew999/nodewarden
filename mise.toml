@@ -236,7 +236,7 @@ description = "Show, as a diff, exactly how vault:setup will change every projec
 run         = "nu scripts/vault.nu preview"
 
 [tasks."vault:unlock"]
-description = "Unlock NodeWarden for the command line and fnox (asks for your master password; the first time on a Mac also your API key, since the command line can't use passkeys). The session stays in the macOS keychain until vault:lock."
+description = "Unlock NodeWarden for the command line and fnox, and fetch the latest from it (asks for your master password; the first time on a Mac, or after 30 days unused, also your API key, since the command line can't use passkeys). The session stays in the macOS keychain until vault:lock."
 raw         = true
 run         = "sh scripts/vault-session.sh unlock"
 

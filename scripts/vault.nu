@@ -435,7 +435,7 @@ def stand-in [cfg: record, entry: any, nw: any] {
   let fid = ($nw.folders | where name == $folder | get -o 0.id)
   let here = ($nw.items | where folderId == $fid)
   if ($here | where name == $item | is-not-empty) { return null }
-  let alike = ($here | where {|i| $i.name | str downcase | str contains ($item | str downcase) } | get name)
+  let alike = ($here | where {|i| $i.name | str contains -i $item } | get name)
   if ($alike | is-empty) { null } else { $alike }
 }
 

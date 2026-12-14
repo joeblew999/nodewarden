@@ -32,34 +32,64 @@ if [ "$cmd" = unlock ] && ! grep -q '^\[providers\.shared\]' "$config" 2>/dev/nu
 fi
 
 # ── NodeWarden ───────────────────────────────────────────────────────────────
+# Sign this Mac's command line in with the personal API key (it can't use passkeys).
+api_key_signin() {
+  env -u BW_SESSION BITWARDENCLI_APPDATA_DIR="$dst_dir" bw config server "$NODEWARDEN_URL" >/dev/null
+  echo "  $1"
+  echo "  The command line can't use passkeys, so it signs in with your API key:"
+  echo "    open $NODEWARDEN_URL → Settings → API Key → View API Key (asks your master password),"
+  echo "    then paste client_id and client_secret below."
+  if ! env -u BW_CLIENTID -u BW_CLIENTSECRET -u BW_SESSION BITWARDENCLI_APPDATA_DIR="$dst_dir" bw login --apikey >/dev/null \
+     || [ "$(state "$dst_dir")" = unauthenticated ]; then
+    echo "  ✗ Sign-in with the API key failed (see the message above). Check client_id and client_secret, then run this again." >&2
+    exit 1
+  fi
+  echo "  ✓ signed in"
+}
+
+# Sets dst to an unlocked session: the one given or kept in the keychain, else asks.
+unlock_nodewarden() {
+  dst="${VAULT_TARGET_SESSION:-}"
+  [ -n "$dst" ] && [ "$(state "$dst_dir" "$dst")" = unlocked ] || dst="$(saved_session)"
+  if [ -z "$dst" ] || [ "$(state "$dst_dir" "$dst")" != unlocked ]; then
+    echo "  Unlock NodeWarden with your master password:"
+    dst=$(env -u BW_SESSION BITWARDENCLI_APPDATA_DIR="$dst_dir" bw unlock --raw) || true
+    if [ -z "$dst" ] || [ "$(state "$dst_dir" "$dst")" != unlocked ]; then
+      echo "  ✗ NodeWarden is not unlocked (see the message above)." >&2
+      exit 1
+    fi
+  fi
+}
+
+sync_nodewarden() {
+  env -u BW_SESSION BITWARDENCLI_APPDATA_DIR="$dst_dir" BW_SESSION="$dst" BW_NOINTERACTION=true bw sync 2>&1
+}
+
 case "$(state "$dst_dir")" in
   unlocked|locked)
     if ! same_url "$(server "$dst_dir")" "$NODEWARDEN_URL"; then
       echo "  ✗ This Mac's NodeWarden command line is signed in to $(server "$dst_dir"), not $NODEWARDEN_URL." >&2
       exit 1
     fi ;;
-  *)
-    env -u BW_SESSION BITWARDENCLI_APPDATA_DIR="$dst_dir" bw config server "$NODEWARDEN_URL" >/dev/null
-    echo "  First sign-in of this Mac's command line to NodeWarden ($NODEWARDEN_URL)."
-    echo "  It can't use passkeys, so it signs in with your API key instead:"
-    echo "    open $NODEWARDEN_URL → Settings → API Key → View API Key (asks your master password),"
-    echo "    then paste client_id and client_secret below."
-    if ! env -u BW_CLIENTID -u BW_CLIENTSECRET -u BW_SESSION BITWARDENCLI_APPDATA_DIR="$dst_dir" bw login --apikey >/dev/null \
-       || [ "$(state "$dst_dir")" = unauthenticated ]; then
-      echo "  ✗ Sign-in with the API key failed (see the message above). Check client_id and client_secret, then run this again." >&2
+  *) api_key_signin "First sign-in of this Mac's command line to NodeWarden ($NODEWARDEN_URL)." ;;
+esac
+unlock_nodewarden
+
+# Fetch the latest from NodeWarden (items added in the web vault or the browser
+# appear only after a sync). NodeWarden ends a command-line sign-in that goes
+# unused for 30 days, or when you sign out all devices: then sign in again.
+if ! out=$(sync_nodewarden); then
+  if [ "$(state "$dst_dir")" = unauthenticated ] || printf '%s' "$out" | grep -qiE 'invalid|expired|unauthori|401|refresh|logged|grant|security stamp'; then
+    env -u BW_SESSION BITWARDENCLI_APPDATA_DIR="$dst_dir" bw logout >/dev/null 2>&1 || true
+    VAULT_TARGET_SESSION=""
+    api_key_signin "NodeWarden no longer accepts this Mac's command-line sign-in (unused for 30 days, or all devices signed out)."
+    unlock_nodewarden
+    if ! out=$(sync_nodewarden); then
+      echo "  ✗ NodeWarden still refuses this Mac: $(printf '%s' "$out" | tail -1)" >&2
       exit 1
     fi
-    echo "  ✓ signed in" ;;
-esac
-
-dst="${VAULT_TARGET_SESSION:-}"
-[ -n "$dst" ] && [ "$(state "$dst_dir" "$dst")" = unlocked ] || dst="$(saved_session)"
-if [ -z "$dst" ] || [ "$(state "$dst_dir" "$dst")" != unlocked ]; then
-  echo "  Unlock NodeWarden with your master password:"
-  dst=$(env -u BW_SESSION BITWARDENCLI_APPDATA_DIR="$dst_dir" bw unlock --raw) || true
-  if [ -z "$dst" ] || [ "$(state "$dst_dir" "$dst")" != unlocked ]; then
-    echo "  ✗ NodeWarden is not unlocked (see the message above)." >&2
-    exit 1
+  else
+    echo "  ! Could not reach NodeWarden to fetch the latest ($(printf '%s' "$out" | tail -1)); using what this Mac already has."
   fi
 fi
 echo "  ✓ NodeWarden unlocked"

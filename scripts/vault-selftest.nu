@@ -43,6 +43,23 @@ def wipe [dir: string, s: string] {
 
 # The test account's personal API key, fetched the way the web vault does it
 # (sign in with the master password hash, then ask for the key).
+# Signs the test account in over the API: {hash, token} (master password hash, access token).
+def test-auth [url: string] {
+  let pre = (http post --insecure --content-type application/json $"($url)/identity/accounts/prelogin" {email: $EMAIL})
+  let iters = ($pre | get -o kdfIterations | default ($pre | get -o KdfIterations) | into string)
+  let hash = (^python3 -I -c "import hashlib,base64,sys; pw,em,it=sys.argv[1],sys.argv[2],int(sys.argv[3]); mk=hashlib.pbkdf2_hmac('sha256',pw.encode(),em.lower().encode(),it,32); print(base64.b64encode(hashlib.pbkdf2_hmac('sha256',mk,pw.encode(),1,32)).decode())" $PW $EMAIL $iters | str trim)
+  let tok = (http post --insecure --content-type application/x-www-form-urlencoded $"($url)/identity/connect/token" {
+    grant_type: "password", username: $EMAIL, password: $hash, scope: "api offline_access",
+    client_id: "cli", deviceType: "8", deviceIdentifier: (random uuid), deviceName: "selftest"})
+  {hash: $hash, token: $tok.access_token}
+}
+
+# "Sign out all devices": every refresh and access token of the test account stops working.
+def revoke-all [url: string] {
+  let a = (test-auth $url)
+  http delete --insecure --content-type application/json -H [Authorization $"Bearer ($a.token)"] --data {masterPasswordHash: $a.hash} $"($url)/api/devices" | ignore
+}
+
 def test-api-key [url: string] {
   let pre = (http post --insecure --content-type application/json $"($url)/identity/accounts/prelogin" {email: $EMAIL})
   let iters = ($pre | get -o kdfIterations | default ($pre | get -o KdfIterations) | into string)
@@ -193,6 +210,17 @@ def main [] {
   let got = (reads $t ($root | path join "proj-a") A_ONLY "")
   if $got.exit_code != 0 or ($got.stdout | str trim) != "a-only-value" { $fails = ($fails | append "after lock + unlock, proj-a cannot read A_ONLY") }
 
+  # NodeWarden refuses the sign-in (all devices signed out, or 30 days unused):
+  # vault:unlock signs in again with the API key by itself
+  revoke-all $DST_URL
+  let re = (at-prompt ($env_test | reject BW_NOINTERACTION) $base $vault "unlock" [
+    ["client_id:" $key.client_id] ["client_secret:" $key.client_secret] ["Master password:" $PW]])
+  if not ($re.stdout =~ 'no longer accepts') or not ($re.stdout =~ 'NodeWarden unlocked') { $fails = ($fails | append "vault:unlock did not sign in again after NodeWarden refused the old sign-in") }
+  let ds = (with-env $env_test { do { cd $base; ^fnox get BW_SESSION } | complete | get stdout | str trim })
+  let t = ($env_test | merge {VAULT_TARGET_SESSION: $ds})
+  let got = (reads $t ($root | path join "proj-a") A_ONLY "")
+  if $got.exit_code != 0 or ($got.stdout | str trim) != "a-only-value" { $fails = ($fails | append "after signing in again, proj-a cannot read A_ONLY") }
+
   # re-running is safe: nothing copied twice, nothing left to switch
   # the old vault signed in again: still nothing to copy (renamed ones included)
   with-env {BITWARDENCLI_APPDATA_DIR: $src_dir, NODE_TLS_REJECT_UNAUTHORIZED: "0"} { ^bw logout | complete | ignore }
@@ -212,7 +240,7 @@ def main [] {
   rm -rf $base
 
   print ""
-  if ($fails | is-empty) { print "✓ self-test passed: copy, folders, website login, note, keychain secret, keychain placeholder, partial-name check, switch-over, profiles, vault:set, vault:rename, lock/unlock and re-run all work" } else {
+  if ($fails | is-empty) { print "✓ self-test passed: copy, folders, website login, note, keychain secret, keychain placeholder, partial-name check, switch-over, profiles, vault:set, vault:rename, lock/unlock, signing in again and re-run all work" } else {
     for f in $fails { print $"✗ ($f)" }
     exit 1
   }
