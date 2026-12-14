@@ -84,7 +84,7 @@ def main [] {
 
   # ── fixture: an old-style fnox setup reading from fnox-secrets
   $"[providers.keychain]\ntype = \"keychain\"\nservice = \"($KC)\"\n\n[secrets]\nBW_SESSION = { provider = \"keychain\", value = \"BW_SESSION\" }\n\n[providers.bitwarden]\ntype = \"bitwarden\"\nfolder = \"fnox-secrets\"   # old\n\n[daemon]\nenabled = false\n" | save ($cfg | path join "config.toml")
-  "# proj-a test\n[providers.bitwarden]\ntype = \"bitwarden\"\nfolder = \"fnox-secrets\"\n\n[secrets]\nA_ONLY = { provider = \"bitwarden\", value = \"A_ONLY\" }\nSHARED_X = { provider = \"bitwarden\", value = \"SHARED_X\" }\nKC_ONLY = { provider = \"keychain\", value = \"KC_ONLY\" }\nKC_PTR = { provider = \"bitwarden\", value = \"KC_PTR\" }\nRENAMED = { provider = \"bitwarden\", value = \"NEW_NAME\" }\n" | save ($root | path join "proj-a/fnox.toml")
+  "# proj-a test\n[providers.bitwarden]\ntype = \"bitwarden\"\nfolder = \"fnox-secrets\"\n\n[secrets]\nA_ONLY = { provider = \"bitwarden\", value = \"A_ONLY\" }\nSHARED_X = { provider = \"bitwarden\", value = \"SHARED_X\" }\nKC_ONLY = { provider = \"keychain\", value = \"KC_ONLY\" }\nKC_PTR = { provider = \"bitwarden\", value = \"KC_PTR\" }\nRENAMED = { provider = \"bitwarden\", value = \"NEW_NAME\" }\nPART = { provider = \"bitwarden\", value = \"PART\" }\nPART_FAKE = { provider = \"bitwarden\", value = \"PART_FAKE\" }\n" | save ($root | path join "proj-a/fnox.toml")
   "[secrets]\nSHARED_X = { provider = \"bitwarden\", value = \"SHARED_X\" }\nREMY_KEY = { provider = \"bitwarden\", value = \"REMY_SECRET\" }\n\n# the profile's own comment\n[profiles.prof.secrets]\nP_SECRET = { provider = \"bitwarden\", value = \"P_SECRET\" }\n" | save ($root | path join "remy-test/fnox.toml")
   "[secrets]\nSHARED_X = { provider = \"bitwarden\", value = \"SHARED_X\" }\nB_BAD = { keychain = \"MISSING_ONE\" }\n" | save ($root | path join "proj-b/fnox.toml")
 
@@ -103,7 +103,7 @@ def main [] {
   wipe $src_dir $ss
   let old = (mk $src_dir $ss folder {name: "fnox-secrets"}).id
   let web = (mk $src_dir $ss folder {name: "Websites"}).id
-  for kv in [[A_ONLY a-only-value] [SHARED_X shared-x-value] [REMY_SECRET remy-value] [P_SECRET profile-value] [OLD_UNUSED old-value] [OLD_NAME renamed-value] [BW_SESSION stale-session]] {
+  for kv in [[A_ONLY a-only-value] [SHARED_X shared-x-value] [REMY_SECRET remy-value] [P_SECRET profile-value] [OLD_UNUSED old-value] [OLD_NAME renamed-value] [PART_FAKE fake-value] [BW_SESSION stale-session]] {
     mk $src_dir $ss item (item $kv.0 $kv.1 $old) | ignore
   }
   mk $src_dir $ss item {type: 1, name: "example.com", notes: "web notes", favorite: true, reprompt: 0, folderId: $web,
@@ -170,11 +170,18 @@ def main [] {
   let got = (reads $t ($root | path join "proj-b") B_BAD "")
   if $got.exit_code != 0 or ($got.stdout | str trim) != "missing-value" { $fails = ($fails | append "vault:set MISSING_ONE did not make proj-b readable") }
 
+  # fnox would read PART_FAKE for PART (it matches part of a name): check must say so
+  let ck = (with-env $t { do { cd $base; ^nu $vault check proj-a } | complete })
+  if $ck.exit_code == 0 or not ($ck.stdout =~ 'reads PART_FAKE instead') { $fails = ($fails | append "vault:check did not flag PART being read from PART_FAKE") }
+  with-env ($t | merge {VAULT_VALUE: "part-value"}) { do { cd $base; ^nu $vault set PART } | complete | ignore }
+
   # a secret saved under an older name: vault:rename puts it where proj-a looks
   if (reads $t ($root | path join "proj-a") RENAMED "").exit_code == 0 { $fails = ($fails | append "RENAMED should be unreadable before vault:rename") }
   let rn = (with-env $t { do { cd $base; ^nu $vault rename OLD_NAME NEW_NAME } | complete })
   let got = (reads $t ($root | path join "proj-a") RENAMED "")
   if $rn.exit_code != 0 or $got.exit_code != 0 or ($got.stdout | str trim) != "renamed-value" { $fails = ($fails | append "vault:rename OLD_NAME NEW_NAME did not make proj-a's RENAMED readable") }
+  let ck = (with-env $t { do { cd $base; ^nu $vault check proj-a } | complete })
+  if $ck.exit_code != 0 { $fails = ($fails | append $"vault:check proj-a still fails after vault:set PART and vault:rename: ($ck.stdout | str trim)") }
 
   # daily use: lock, unlock at the prompt (master password only), read again
   with-env $t { do { cd $base; ^nu $vault lock } | complete | ignore }
@@ -205,7 +212,7 @@ def main [] {
   rm -rf $base
 
   print ""
-  if ($fails | is-empty) { print "✓ self-test passed: copy, folders, website login, note, keychain secret, keychain placeholder, switch-over, profiles, vault:set, vault:rename, lock/unlock and re-run all work" } else {
+  if ($fails | is-empty) { print "✓ self-test passed: copy, folders, website login, note, keychain secret, keychain placeholder, partial-name check, switch-over, profiles, vault:set, vault:rename, lock/unlock and re-run all work" } else {
     for f in $fails { print $"✗ ($f)" }
     exit 1
   }

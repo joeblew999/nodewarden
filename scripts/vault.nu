@@ -160,7 +160,11 @@ def rewrite-project [text: string, repo: string, plan: list, provs: record] {
   if $uses_project {
     let block = (provider-block (project-folder $repo))
     let have = ($out | enumerate | where {|r| $r.item =~ '^\s*\[providers\.project\]' } | get -o 0.index)
-    if $have != null {
+    # Already right (whatever a formatter did to its spacing): leave it exactly as it is.
+    let cur = ($provs | get -o project)
+    let right = ($cur != null) and ($cur.type? == "bitwarden") and ($cur.profile? == $PROFILE) and ($cur.folder? == (project-folder $repo))
+    if $have != null and $right {
+    } else if $have != null {
       let rest = ($out | skip ($have + 1))
       let n = ($rest | take while {|l| not ($l =~ '^\s*\[') and ($l | str trim | is-not-empty) } | length)
       $out = ($out | take $have | append ($block | drop 1) | append ($rest | skip $n))
@@ -340,6 +344,17 @@ def keychain-lookup [rows: list] {
   } | flatten
 }
 
+# What a keychain entry holds, read through fnox: "empty", "a value", or the
+# error. The value itself is never returned or printed.
+def keychain-probe [service: string, account: string] {
+  let dir = (mktemp -d)
+  {providers: {kc: {type: "keychain", service: $service}}, secrets: {PROBE: {provider: "kc", value: $account}}} | to toml | save ($dir | path join "fnox.toml")
+  let x = (do { cd $dir; ^fnox --no-daemon get PROBE } | complete)
+  rm -rf $dir
+  if $x.exit_code != 0 { return $"unreadable \(($x.stderr | str trim | lines | where {|l| $l | str trim | is-not-empty } | last | default '' | str substring 0..160)\)" }
+  if ($x.stdout | str trim | is-empty) { "empty" } else { "a value" }
+}
+
 def keychain-values [names: list<string>] {
   keychain-lookup ($names | each {|n| {item: $n, service: (keychain-service), account: $n} })
 }
@@ -399,16 +414,34 @@ def why-unreadable [cfg: record, key: string, entry: any, nw: any] {
     # Items an older tool made as pointers to a macOS keychain entry (no value of their own).
     let svc = ($i.fields? | default [] | where name == "fnox_service" | get -o 0.value)
     let acct = ($i.fields? | default [] | where name == "fnox_account" | get -o 0.value)
-    let ptr = if ($svc | is-not-empty) { $"; it points at keychain service '($svc)', account '($acct)'" } else { "" }
+    let ptr = if ($svc | is-not-empty) {
+      $"; it points at keychain service '($svc)', account '($acct)', which holds: (keychain-probe $svc ($acct | default $ref.item))"
+    } else { "" }
     return $"($ref.item) in ($folder) is a ($kind) with an empty ($field); ($has_text)($ptr)"
   }
   $"($ref.item) is in ($folder) with a ($field), yet fnox could not read it"
 }
 
+# When no item has the exact name, fnox uses any item in the folder whose name
+# contains it (WINGPOST_MCP_TOKEN_CLAUDE_CODE → ..._FAKE). Returns the names it
+# would read instead, or null when the exact item is there (or can't be told).
+def stand-in [cfg: record, entry: any, nw: any] {
+  if $nw == null or not (is-record $entry) { return null }
+  let prov = ($entry.provider? | default ($cfg.default_provider? | default ""))
+  if $prov not-in ["shared" "project"] { return null }
+  let folder = if $prov == "shared" { $SHARED } else { $cfg | get -o providers.project.folder | default "?" }
+  let item = ($entry.value? | default "" | split row "/" | first)
+  if ($item | is-empty) { return null }
+  let fid = ($nw.folders | where name == $folder | get -o 0.id)
+  let here = ($nw.items | where folderId == $fid)
+  if ($here | where name == $item | is-not-empty) { return null }
+  let alike = ($here | where {|i| $i.name | str downcase | str contains ($item | str downcase) } | get name)
+  if ($alike | is-empty) { null } else { $alike }
+}
+
 # Reads every secret each project lists, through fnox, exactly as the project would.
 def check-all [only: any] {
-  mut nw: any = null
-  mut loaded = false
+  let nw = (nodewarden-index)
   mut out = []
   for d in (project-dirs) {
     let repo = ($d | path basename)
@@ -419,16 +452,15 @@ def check-all [only: any] {
       $p.body | get -o secrets | default {} | transpose key entry | each {|e| {profile: $p.name, key: $e.key, entry: $e.entry} }
     } | flatten)
     let all = ($top | append $profs)
-    let bad = ($all | where {|e|
+    let failed = ($all | each {|e|
+      let name = (if $e.profile == null { $e.key } else { $"($e.profile)/($e.key)" })
       let r = (do { cd $d; if $e.profile == null { ^fnox get $e.key } else { ^fnox -P $e.profile get $e.key } } | complete)
-      $r.exit_code != 0
-    })
-    if ($bad | is-not-empty) and not $loaded { $nw = (nodewarden-index); $loaded = true }
-    let idx = $nw
-    let failed = ($bad | each {|e| {
-      name: (if $e.profile == null { $e.key } else { $"($e.profile)/($e.key)" })
-      why: (why-unreadable $cfg $e.key $e.entry $idx)
-    } })
+      if $r.exit_code != 0 { return {name: $name, why: (why-unreadable $cfg $e.key $e.entry $nw)} }
+      let sub = (stand-in $cfg $e.entry $nw)
+      if $sub == null { return null }
+      let item = ($e.entry.value? | default "" | split row "/" | first)
+      {name: $name, why: $"no item named ($item), so fnox reads ($sub | str join ', ') instead \(it falls back to a name containing the one asked for\): mise run vault:set ($item)"}
+    } | compact)
     $out = ($out | append {repo: $repo, total: ($all | length), failed: $failed})
   }
   $out
@@ -436,6 +468,7 @@ def check-all [only: any] {
 
 def print-check [res: list] {
   for r in $res {
+    if $r.total == 0 { print $"  - ($r.repo): lists no secrets"; continue }
     if ($r.failed | is-empty) { print $"  ✓ ($r.repo): all ($r.total) readable"; continue }
     print $"  ✗ ($r.repo): cannot read ($r.failed | get name | str join ', ')"
     for f in $r.failed { print $"      ($f.name): ($f.why)" }
