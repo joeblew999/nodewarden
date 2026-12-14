@@ -1,4 +1,4 @@
-# AGENTS.joeblew999.md — fork agent guide
+# joeblew999/AGENTS.md — fork agent guide
 
 Brief for any AI agent (and person) working on the `joeblew999/nodewarden` fork.
 Follow upstream's project conventions plus this file.
@@ -10,7 +10,7 @@ through `mise run <task>`. Never call `wrangler`, `npm`, `npx`, `node`, `bw`,
 `fnox` or `nu` directly, and never use the Cloudflare MCP tools on this project.
 `mise tasks` lists the tasks; each description says what it touches.
 A new Mac starts with `mise run setup` (tools, NodeWarden's address in
-`mise.local.toml`, the command line and fnox connected to NodeWarden,
+`joeblew999/local.env`, the command line and fnox connected to NodeWarden,
 wrangler's Cloudflare login, a check of every project, the Bitwarden apps).
 Claude Code enforces this with deny rules in `.claude/settings.json`.
 
@@ -25,7 +25,7 @@ owner's to run. Everything else is safe for an agent to run.
 ## The one vault for every joeblew999 project
 
 NodeWarden is the single password vault for all joeblew999 projects; this repo
-holds the server and the tooling (`scripts/vault.nu`, `vault:*` tasks).
+holds the server and the tooling (`joeblew999/vault.nu`, `vault:*` tasks).
 Secrets are scoped per project: each project's own `fnox.toml` lists the
 secrets it uses, and it gets only those. Folders in NodeWarden:
 
@@ -48,10 +48,10 @@ under an older name,
 against two throwaway local servers (`selftest:server 47871` / `47872`),
 typing at the real prompts.
 
-The command line can't use passkeys, so `scripts/vault-session.sh` signs it in
+The command line can't use passkeys, so `joeblew999/vault-session.sh` signs it in
 with the personal API key (web vault → Settings → API Key) the first time on
 a Mac, then unlocks with the master password. It does all the prompting, in
-plain sh; `scripts/vault.nu` never asks anything and runs fnox with
+plain sh; `joeblew999/vault.nu` never asks anything and runs fnox with
 `FNOX_NON_INTERACTIVE=1`.
 NodeWarden has no organizations, so sharing a folder with another person needs
 a second account and a copy, not a shared collection.
@@ -63,8 +63,8 @@ rather than running the command by hand.
 ## Production address
 
 NodeWarden answers only on a host of a Cloudflare domain on this account, set
-as `NODEWARDEN_URL` in `mise.local.toml` (git ignores it, so the address stays
-out of this public repo; mise refuses to run without it). `mise run deploy`
+as `NODEWARDEN_URL` in `joeblew999/local.env` (never committed, so the address
+stays out of this public repo; `mise run setup` writes it). `mise run deploy`
 attaches the route (`wrangler deploy --routes`) and refuses if the host has
 no DNS record; `wrangler.toml` keeps the workers.dev address and preview URLs
 off, and `verify` checks the old address stays off. `edge:setup` adds the
@@ -78,9 +78,13 @@ until then. Passkeys belong to an address: add them again after a move.
 
 ## Branches
 
-One branch: `main` = upstream `shuaiplus/nodewarden` + this fork's additions
-(`mise.toml`, `fnox.toml`, `scripts/vault*`, this file, `CLAUDE.md`,
-`.claude/settings.json`, the D1 `database_id` in `wrangler.toml`).
+One branch: `main` = upstream `shuaiplus/nodewarden` + this fork's additions.
+Everything the fork adds is in `joeblew999/` (tasks.toml, the Nushell and sh
+scripts, this guide, .gitignore for local.env). Outside it, only: `mise.toml`
+(tools, env, and `includes` of joeblew999/tasks.toml), `fnox.toml`,
+`.claude/` (settings.json, CLAUDE.md), and in `wrangler.toml` the D1
+`database_id` plus `workers_dev`/`preview_urls = false`. Upstream's own files
+are never edited, so syncs don't conflict.
 Update with `mise run upstream:sync`, then push.
 
 ## Fork quirks

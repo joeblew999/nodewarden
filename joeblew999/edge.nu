@@ -3,7 +3,7 @@
 # edge:remove-site.
 #
 # NodeWarden on your own Cloudflare domain. The address (NODEWARDEN_URL) is in
-# mise.local.toml, which git ignores, so it stays out of this public repo.
+# joeblew999/local.env, never committed, so it stays out of this public repo.
 #   - DNS: a proxied record for the host (AAAA 100::, no origin server: the
 #     Worker answers). The zone's own *.<domain> certificate covers it, so no
 #     certificate names the host and it stays out of the public certificate
@@ -31,7 +31,7 @@ def host [] {
   let u = ($env.NODEWARDEN_URL? | default "")
   let p = (try { $u | url parse } catch { null })
   if $p == null or $p.scheme != "https" or ($p.host | str ends-with ".workers.dev") or ($p.path not-in ["" "/"]) {
-    fail $"NODEWARDEN_URL must be https://<a host on your own Cloudflare domain> \(mise.local.toml; mise run setup writes it\); it is '($u)'"
+    fail $"NODEWARDEN_URL must be https://<a host on your own Cloudflare domain> \(joeblew999/local.env; mise run setup writes it\); it is '($u)'"
   }
   $p.host
 }

@@ -9,7 +9,7 @@
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)
 root=$(dirname "$here")
-local_toml="$root/mise.local.toml"
+local_env="$here/local.env"   # never committed (joeblew999/.gitignore)
 step() { printf '\n── %s\n' "$1"; }
 ask_yes() { printf '  %s [y/N] ' "$1"; read -r a; case "$a" in y|Y|yes) return 0 ;; *) return 1 ;; esac; }
 
@@ -30,14 +30,9 @@ if ! curl -fsS -o /dev/null --max-time 15 $k "$url/alive" 2>/dev/null; then
   echo "  ✗ NodeWarden doesn't answer at $url (check the address, or mise run edge:status)." >&2
   exit 1
 fi
-if ! grep -qs '^[[:space:]]*NODEWARDEN_URL[[:space:]]*=' "$local_toml"; then
-  if [ -e "$local_toml" ]; then
-    echo "  ✗ Add this line under [env] in mise.local.toml, then run setup again:" >&2
-    echo "      NODEWARDEN_URL = \"$url\"" >&2
-    exit 1
-  fi
-  printf '[env]\n# This checkout only (git ignores this file): where NodeWarden answers.\nNODEWARDEN_URL = "%s"\n' "$url" > "$local_toml"
-  echo "  ✓ saved in mise.local.toml (git ignores it, so it stays off GitHub)"
+if ! grep -qs '^NODEWARDEN_URL=' "$local_env"; then
+  printf '# This checkout only, never committed: where NodeWarden answers.\nNODEWARDEN_URL=%s\n' "$url" >> "$local_env"
+  echo "  ✓ saved in joeblew999/local.env (never committed, so it stays off GitHub)"
 fi
 export NODEWARDEN_URL="$url"
 echo "  ✓ NodeWarden answers at $url"

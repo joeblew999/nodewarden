@@ -1,0 +1,320 @@
+# Every task this fork adds, loaded by the root mise.toml ([task_config]).
+# Run from the repo root: mise run <task>. Paths below are relative to it.
+
+# ── This Mac ─────────────────────────────────────────────────────────────────
+
+[setup]
+description = "Set up this Mac for NodeWarden; safe to re-run. Installs the tools (bw, fnox, nushell, node, npm packages), saves NodeWarden's address in joeblew999/local.env (asks the first time; never committed), connects the command line and every project's fnox to NodeWarden (asks your API key the first time, and your master password), signs wrangler in to Cloudflare, checks every project can read its secrets, then checks the Bitwarden apps and lists what only you can click."
+raw         = true
+run         = "sh joeblew999/setup.sh"
+
+# ── Local ────────────────────────────────────────────────────────────────────
+
+[install]
+description = "Install npm dependencies exactly as pinned in package-lock.json (npm ci). Skipped when package.json and the lockfile haven't changed."
+run         = "npm ci --no-audit --no-fund"
+sources     = ["package.json", "package-lock.json"]
+outputs     = ["node_modules/.package-lock.json"]
+
+[build]
+description = "Build the web vault into dist/."
+depends     = ["install"]
+run         = "npm run build"
+
+[test]
+description = "Run every test:* suite in package.json. A suite whose test file is missing from the repo (an upstream packaging slip) is reported as skipped; any real failure fails the task."
+depends     = ["install"]
+shell       = "nu -c"
+quiet       = true
+run         = '''
+let suites = (open package.json | get scripts | transpose name cmd | where name starts-with "test:")
+mut failed = []
+for s in $suites {
+  let files = ($s.cmd | parse --regex '(scripts/[^\s]+\.test\.[a-z]+)' | get capture0)
+  let missing = ($files | where {|f| not ($f | path exists) })
+  if ($missing | is-not-empty) {
+    print $"  – ($s.name): skipped, test file missing: ($missing | str join ', ')"
+    continue
+  }
+  let r = (^npm run --silent $s.name | complete)
+  if $r.exit_code == 0 {
+    print $"  ✓ ($s.name)"
+  } else {
+    print $r.stdout $r.stderr
+    print $"  ✗ ($s.name)"
+    $failed = ($failed | append $s.name)
+  }
+}
+if ($failed | is-not-empty) {
+  print -e $"✗ failed: ($failed | str join ', ')"
+  exit 1
+}
+'''
+
+[dev]
+description = "Run NodeWarden locally with wrangler dev (local D1 and R2; production is not touched)."
+depends     = ["install"]
+raw         = true
+run         = "npm run dev"
+
+# ── Production ───────────────────────────────────────────────────────────────
+
+[deploy]
+description  = "Deploy this checkout to production at NODEWARDEN_URL (a route on your own domain; the old workers.dev address and preview URLs stay off). Runs the tests and records a database restore point first, asks for confirmation, deploys (wrangler builds dist/), then runs verify. Refuses if the address has no DNS record yet (mise run edge:setup)."
+depends      = ["test", "db:snapshot"]
+confirm      = "Deploy this checkout to production?"
+run          = '''
+host=$(printf '%s' "${NODEWARDEN_URL:-}" | sed -E 's#^https://([^/:]+)/?$#\1#')
+case "$host" in
+  ""|*/*|*:*|*.workers.dev) echo "  ✗ NODEWARDEN_URL must be https://<host on your own Cloudflare domain> (joeblew999/local.env; mise run setup writes it); it is '${NODEWARDEN_URL:-}'" >&2; exit 1 ;;
+esac
+# ask the domain's own nameserver, so a stale "no such name" in a DNS cache can't fool this
+ns=$(dig +short NS "${host#*.}" | head -1)
+if [ -z "$(dig +short "$host" ${ns:+@$ns})" ]; then
+  echo "  ✗ $host has no DNS record yet, so NodeWarden would be unreachable: mise run edge:setup first" >&2
+  exit 1
+fi
+wrangler deploy --routes "$host/*"
+'''
+depends_post = ["verify"]
+
+["deploy:status"]
+description = "Show which Worker version is live in production. Read-only."
+depends     = ["install"]
+run         = "wrangler deployments status"
+
+["deploy:versions"]
+description = "List recent Worker versions, with the ids deploy:rollback takes. Read-only."
+depends     = ["install"]
+run         = "wrangler versions list"
+
+["deploy:rollback"]
+description = "Put an earlier Worker version back into production. Code only: the database is untouched (see db:restore). With no id, rolls back to the previous version. Ids: mise run deploy:versions."
+usage       = 'arg "[version_id]" help="Worker version id from deploy:versions"'
+depends     = ["install"]
+confirm     = "Roll production back to an earlier Worker version?"
+raw         = true
+run         = 'wrangler rollback ${usage_version_id:-}'
+
+[verify]
+description = "Check production: NODEWARDEN_URL's /alive and /api/config answer 200, the live web vault is the same build as dist/ in this checkout, the old workers.dev address is off, and JWT_SECRET is set. Read-only."
+depends     = ["secrets:check"]
+shell       = "nu -c"
+quiet       = true
+run         = '''
+let url = ($env.NODEWARDEN_URL? | default "")
+if $url == "" { print -e "  ✗ NodeWarden's address isn't set on this Mac: mise run setup"; exit 1 }
+def code [u: string] { do { ^curl -s -o /dev/null -w "%{http_code}" --max-time 15 $u } | complete | get stdout }
+mut bad = 0
+# a new address can take a minute to answer everywhere: give it two
+mut first = (code $"($url)/alive")
+for i in 1..12 { if $first == "200" { break }; sleep 10sec; $first = (code $"($url)/alive") }
+for r in [["/alive" $first] ["/api/config" (code $"($url)/api/config")]] {
+  if $r.1 == "200" { print $"  ✓ ($url)($r.0) → 200" } else { print -e $"  ✗ ($url)($r.0) → (if $r.1 == '000' { 'no answer' } else { $'HTTP ($r.1)' })"; $bad += 1 }
+}
+let old = (code $"($env.NODEWARDEN_WORKERS_DEV)/alive")
+if $old == "200" { print -e $"  ✗ the old address ($env.NODEWARDEN_WORKERS_DEV) still answers"; $bad += 1 } else { print $"  ✓ the old address ($env.NODEWARDEN_WORKERS_DEV) is off" }
+let version = (open --raw shared/app-version.ts | parse --regex "'([^']+)'" | get 0.capture0)
+let bundle_re = 'src="/(assets/index-[^"]+\.js)"'
+let live = (^curl -sS $"($url)/" | parse --regex $bundle_re | get -o 0.capture0)
+if not ("dist/index.html" | path exists) {
+  print $"  – no local build to compare with \(mise run build\); live bundle is ($live)"
+} else {
+  let local = (open --raw dist/index.html | parse --regex $bundle_re | get -o 0.capture0)
+  if $live == $local {
+    print $"  ✓ live web vault is this checkout's build: v($version), ($live)"
+  } else {
+    print -e $"  ✗ live bundle ($live) differs from this checkout's build ($local)"
+    $bad += 1
+  }
+}
+if $bad > 0 { exit 1 }
+'''
+
+[logs]
+description = "Stream live production logs (wrangler tail). Ctrl-C to stop."
+depends     = ["install"]
+raw         = true
+run         = "wrangler tail"
+
+# ── Production address: NodeWarden on your own Cloudflare domain ────────────
+
+["edge:status"]
+description = "Show how NodeWarden's address (NODEWARDEN_URL) is set up on Cloudflare: DNS record, route, certificate, sign-in rate limit, Bot Fight Mode, and that the old workers.dev address is off. Read-only. Needs vault:unlock (reads CLOUDFLARE_API_TOKEN)."
+run         = "nu joeblew999/edge.nu status"
+
+["edge:setup"]
+description = "Add the proxied DNS record for NODEWARDEN_URL's host and a rate limit on the sign-in endpoints (Cloudflare API). Safe to re-run. Then mise run deploy attaches the route and turns the old address off. Needs vault:unlock."
+confirm     = "Add NodeWarden's DNS record and sign-in rate limit on Cloudflare?"
+run         = "nu joeblew999/edge.nu setup"
+
+["edge:site"]
+description = "List everything on Cloudflare that serves a hostname on the domain: DNS records, Worker routes and custom domains, rules naming it, and the Workers or Cloudflare Tunnel behind it (marking those that serve nothing else). Read-only. Needs vault:unlock."
+usage       = 'arg "<host>" help="Hostname, e.g. old.example.com"'
+run         = 'nu joeblew999/edge.nu site "$usage_host"'
+
+["edge:remove-site"]
+description = "Delete everything edge:site lists for a hostname: its rules, routes, custom domains and DNS records, and the Workers and tunnel that serve nothing else. For retiring an old site. Refuses NodeWarden's own address. Needs vault:unlock."
+usage       = 'arg "<host>" help="Hostname to remove, e.g. old.example.com"'
+confirm     = "Delete everything on Cloudflare for {{usage.host}} (run mise run edge:site {{usage.host}} first to see it)? Deleted Workers can't be restored."
+run         = 'nu joeblew999/edge.nu remove-site "$usage_host"'
+
+# ── Production database ─────────────────────────────────────────────────────
+
+["db:snapshot"]
+description = "Record a restore point for the production vault database (a D1 Time Travel bookmark) in .wrangler/restore-points.log, with the time, git commit and app version. Read-only."
+depends     = ["install"]
+shell       = "nu -c"
+quiet       = true
+run         = '''
+let out = (^wrangler d1 time-travel info $env.NODEWARDEN_DB | complete)
+if $out.exit_code != 0 { print -e $out.stderr; exit 1 }
+let bookmark = ($out.stdout | parse --regex "bookmark is '([^']+)'" | get -o 0.capture0)
+if $bookmark == null { print -e $out.stdout; print -e "✗ no bookmark in wrangler's output"; exit 1 }
+let when = (date now | date to-timezone UTC | format date "%Y-%m-%dT%H:%M:%SZ")
+let commit = (^git rev-parse --short HEAD | str trim)
+let version = (open --raw shared/app-version.ts | parse --regex "'([^']+)'" | get 0.capture0)
+mkdir .wrangler
+$"($when)  ($bookmark)  commit ($commit)  v($version)\n" | save --append .wrangler/restore-points.log
+print $"  ✓ restore point ($bookmark)"
+print $"    to go back to it: mise run db:restore ($bookmark)"
+'''
+
+["db:restore"]
+description = "Restore the production vault database to a restore point from db:snapshot (listed in .wrangler/restore-points.log). Everything written after that point is lost."
+usage       = 'arg "<bookmark>" help="Bookmark from .wrangler/restore-points.log"'
+depends     = ["install"]
+confirm     = "Overwrite the production vault database with an earlier state? Everything written after it is lost."
+raw         = true
+run         = 'wrangler d1 time-travel restore "$NODEWARDEN_DB" --bookmark="$usage_bookmark"'
+
+# ── Production secrets ───────────────────────────────────────────────────────
+
+["secrets:check"]
+description = "Check the production Worker has JWT_SECRET set. Shows secret names only, never values. Read-only."
+depends     = ["install"]
+shell       = "nu -c"
+quiet       = true
+run         = '''
+let names = (^wrangler secret list --format json | from json | get name)
+if "JWT_SECRET" in $names {
+  print "  ✓ JWT_SECRET is set"
+} else {
+  print -e "  ✗ JWT_SECRET is missing: mise run secrets:rotate-jwt"
+  exit 1
+}
+'''
+
+["secrets:rotate-jwt"]
+description = "Generate a new random JWT_SECRET, keep a copy in NodeWarden (NODEWARDEN_JWT_SECRET, folder Projects/nodewarden), then set it on the Worker. Open sessions refresh automatically; scheduled-backup settings (encrypted with this secret) must be re-saved by an admin afterwards. Needs vault:unlock."
+depends     = ["install"]
+confirm     = "Rotate JWT_SECRET? Scheduled-backup settings must be re-saved afterwards."
+shell       = "nu -c"
+quiet       = true
+run         = '''
+let secret = (^openssl rand -base64 48 | str trim)
+with-env {VAULT_VALUE: $secret} { ^nu joeblew999/vault.nu set NODEWARDEN_JWT_SECRET }
+$secret | ^wrangler secret put JWT_SECRET
+print "  ✓ JWT_SECRET rotated; copy kept in NodeWarden as NODEWARDEN_JWT_SECRET"
+'''
+
+# ── Cloudflare login ─────────────────────────────────────────────────────────
+
+["cf:login"]
+description = "Sign wrangler in to Cloudflare (opens a browser). Once per machine, or when the login expires."
+depends     = ["install"]
+raw         = true
+run         = "wrangler login"
+
+["cf:whoami"]
+description = "Show which Cloudflare account wrangler is signed in to. Read-only."
+depends     = ["install"]
+run         = "wrangler whoami"
+
+# ── Upstream ─────────────────────────────────────────────────────────────────
+
+["upstream:sync"]
+description  = "Merge the latest upstream (shuaiplus/nodewarden) main into this checkout, then run the tests. Doesn't push or deploy; on a merge conflict it stops for you to resolve."
+run          = ["git fetch upstream --tags", "git merge --no-edit upstream/main"]
+depends_post = ["test"]
+
+# ── Vault: NodeWarden, the one password vault for every joeblew999 project ───
+# Each project lists the secrets it uses in its own fnox.toml and gets only
+# those. Folders in NodeWarden: Shared, Projects/<repo>, Remy Sport/Dev,
+# Remy Sport/Social, Unused. All of it is in joeblew999/vault.nu; values are
+# never printed.
+
+["vault:setup"]
+description = "ONE-TIME MOVE: copy everything from bitwarden.com into NodeWarden (project secrets into their folders, website logins keep theirs, keychain-only project secrets too), switch every project's fnox.toml to NodeWarden (old files backed up), check every project, then sign the command line out of bitwarden.com. First time on this Mac it asks for your NodeWarden API key (Settings → API Key; the command line can't use passkeys), then your master password; bitwarden.com is only read. Safe to re-run."
+confirm     = "Copy your vault from bitwarden.com into NodeWarden and switch every project over to it?"
+raw         = true
+run         = "sh joeblew999/vault-session.sh setup"
+
+["vault:plan"]
+description = "Show which NodeWarden folder each project secret goes in and which projects use it (names only). Read-only."
+run         = "nu joeblew999/vault.nu plan"
+
+["vault:preview"]
+description = "Show, as a diff, exactly how vault:setup will change every project's fnox.toml and the global fnox config. Changes nothing."
+run         = "nu joeblew999/vault.nu preview"
+
+["vault:unlock"]
+description = "Unlock NodeWarden for the command line and fnox, and fetch the latest from it (asks for your master password; the first time on a Mac, or after 30 days unused, also your API key, since the command line can't use passkeys). The session stays in the macOS keychain until vault:lock."
+raw         = true
+run         = "sh joeblew999/vault-session.sh unlock"
+
+["vault:lock"]
+description = "Lock NodeWarden on this Mac: no project or task can read secrets until vault:unlock."
+run         = "nu joeblew999/vault.nu lock"
+
+["vault:status"]
+description = "Show the NodeWarden server, account and lock state on this Mac, and whether projects read from NodeWarden yet. Shows no secrets."
+run         = "nu joeblew999/vault.nu status"
+
+["vault:list"]
+description = "List NodeWarden's folders and the item names in each (never values). Needs vault:unlock."
+run         = "nu joeblew999/vault.nu list"
+
+["vault:set"]
+description = "Store or replace one secret in NodeWarden, in the folder of the project(s) that list it (asks for the value, hidden). Usage: mise run vault:set NAME [--folder 'Remy Sport/Dev']. Needs vault:unlock."
+usage       = '''
+arg "<name>" help="Secret name, as listed in a project's fnox.toml"
+flag "--folder <folder>" help="NodeWarden folder (only for a name no project lists)"
+'''
+raw         = true
+run         = 'nu joeblew999/vault.nu set "$usage_name" ${usage_folder:+--folder "$usage_folder"}'
+
+["vault:rename"]
+description = "Rename one NodeWarden item (a secret saved under an older name than the one a project now asks for) and move it to the folder the projects expect for the new name. An empty placeholder under the new name is replaced. Values never shown. Usage: mise run vault:rename OLD NEW. Needs vault:unlock."
+usage       = '''
+arg "<old>" help="Current item name in NodeWarden"
+arg "<new>" help="Name a project's fnox.toml asks for"
+'''
+run         = 'nu joeblew999/vault.nu rename "$usage_old" "$usage_new"'
+
+["vault:check"]
+description = "Check that every secret each joeblew999 project lists in its fnox.toml (profiles too) can be read. Readable/unreadable per project; values never shown. Pass a project folder name to check one."
+usage       = 'arg "[project]" help="Only check this project (folder name under joeblew999/)"'
+run         = 'nu joeblew999/vault.nu check $usage_project'
+
+# ── Browser: Chrome, one profile per identity (personal browsing stays in Safari)
+
+["browser:dev"]
+description = "Open Chrome as your everyday profile, for every project's accounts (Cloudflare, GitHub, Fly…). Until it's done, also opens the Bitwarden extension's page and Chrome's password setting, and says the clicks that connect Bitwarden to NodeWarden."
+run         = "nu joeblew999/browser.nu dev"
+
+["browser:remy-sport"]
+description = "Open Chrome as the separate \"Remy Sport\" profile (created the first time, Chrome's own password saving off), for the brand's own accounts; logins save into Remy Sport/Social. Until it's done, also opens the Bitwarden extension's page and says the clicks that connect it to NodeWarden."
+run         = "nu joeblew999/browser.nu remy-sport"
+
+# ── Self-test (local only: production, your keychain and real config untouched)
+
+["selftest:server"]
+description = "Run a throwaway local NodeWarden on 127.0.0.1:PORT with its own empty data (.wrangler/selftest/PORT), for vault:selftest. Production is not touched."
+hide        = true
+usage       = 'arg "<port>"'
+run         = 'wrangler dev -c wrangler.toml --ip 127.0.0.1 --local-protocol https --port "$usage_port" --persist-to ".wrangler/selftest/$usage_port" --inspector-port "$((usage_port - 30000))" --var JWT_SECRET:selftest-only-jwt-secret-0123456789abcdef0123456789 --show-interactive-dev-session=false'
+
+["vault:selftest"]
+description = "Rehearse vault:setup end to end against two throwaway local NodeWarden servers (selftest:server 47871 and 47872, one account each: selftest@example.com) with fake secrets, a test fnox config and a test keychain service. Nothing real is read or changed."
+run         = "nu joeblew999/vault-selftest.nu"

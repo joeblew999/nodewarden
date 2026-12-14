@@ -301,7 +301,7 @@ def keychain-session [] {
 
 def same-url [a: any, b: string] { ($a | default "" | str trim -r -c "/") == ($b | str trim -r -c "/") }
 
-# The session scripts/vault-session.sh unlocked (it does all the prompting, in
+# The session vault-session.sh unlocked (it does all the prompting, in
 # plain sh, so your keyboard reaches bw). Checked before use.
 def preset-session [dir: string, label: string, preset: any] {
   if ($preset | is-not-empty) and ((status-of $dir $preset).status == "unlocked") { return $preset }

@@ -19,6 +19,12 @@ def url [] {
   $u
 }
 
+# The NodeWarden account email this Mac's command line is signed in with.
+def account-email [] {
+  let st = (with-env {BITWARDENCLI_APPDATA_DIR: ($env.NODEWARDEN_BW_DIR? | default "")} { do { ^bw status } | complete })
+  try { $st.stdout | from json | get -o userEmail | default "the one you log in to the website with" } catch { "the one you log in to the website with" }
+}
+
 def read-json [p: string] { if ($p | path exists) { try { open --raw $p | from json } catch { {} } } else { {} } }
 
 # The name Chrome shows for a profile (on the round button, top right).
@@ -42,11 +48,19 @@ def open-profile [dir: string, fallback: string, folders: string] {
     print $"  ✓ Bitwarden is installed here. Click its shield icon; if it asks you to log in, check the"
     print $"    server says ($u) \(else: Logging in on → Self-hosted → that address\)."
   } else {
-    print "  Connect Bitwarden in this profile (the store tab that opened):"
-    print "    1. Add to Chrome (publisher: Bitwarden Inc.), confirm, then pin it: puzzle icon → pin Bitwarden."
-    print $"    2. Click the shield. At \"Logging in on\" choose Self-hosted, Server URL: ($u), Save."
-    print "    3. Log in: your email, then your passkey or master password."
-    print "    4. In Bitwarden: Settings → Notifications → turn on \"Ask to add login\"."
+    print "  Connect Bitwarden in this profile (the store tab that opened). You need no Bitwarden"
+    print "  account: Bitwarden is only the app, and you log in to your own NodeWarden."
+    print "    1. Add to Chrome (publisher: Bitwarden Inc.), confirm. Puzzle icon → pin Bitwarden."
+    print "    2. Click the shield → Log in. Never \"Create account\" or a link to the web app"
+    print "       (that's bitwarden.com, not your vault)."
+    print "    3. Under the email box, small grey text: \"Accessing: bitwarden.com ⌄\" (scroll down in"
+    print "       the panel if needed). Click bitwarden.com → self-hosted. In \"Self-host server URL\":"
+    print $"         ($u)"
+    print "       → Save. The line now says \"Accessing: self-hosted\"."
+    print $"    4. Email: your NodeWarden one \((account-email)\) → Continue → master password."
+    print "    5. \"Awaiting security key interaction…\" = your passkey, the second login step. The panel"
+    print "       can't show the Touch ID prompt: click Read security key, then in the tab that opens"
+    print "       click Read security key again and use Touch ID. Bitwarden then shows your vault."
   }
   print $"  When Bitwarden offers to save a login here, pick the folder: ($folders)."
 }

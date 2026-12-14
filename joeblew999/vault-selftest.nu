@@ -231,7 +231,7 @@ def main [] {
   let got = (reads $t ($root | path join "proj-a") A_ONLY "")
   if $got.exit_code != 0 or ($got.stdout | str trim) != "a-only-value" { $fails = ($fails | append "after signing in again, proj-a cannot read A_ONLY") }
 
-  # NodeWarden moves to a new address (NODEWARDEN_URL in mise.local.toml changes).
+  # NodeWarden moves to a new address (NODEWARDEN_URL in joeblew999/local.env changes).
   # Not answering there yet: keep using the old address, asking nothing.
   let early = (at-prompt ($env_test | reject BW_NOINTERACTION | merge {NODEWARDEN_URL: "https://127.0.0.1:47999"}) $base $vault "unlock" [])
   if not ($early.stdout =~ "doesn't answer at") or not ($early.stdout =~ 'NodeWarden unlocked') { $fails = ($fails | append "vault:unlock did not keep using the old address while the new one doesn't answer yet") }

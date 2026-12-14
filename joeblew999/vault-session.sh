@@ -8,7 +8,7 @@
 #   - unlock NodeWarden with your master password;
 #   - for setup: unlock the old bitwarden.com vault too, if its saved session
 #     has expired (read only).
-# Then it hands the unlocked sessions to scripts/vault.nu, which does the rest
+# Then it hands the unlocked sessions to vault.nu (next to it), which does the rest
 # without asking anything. Never prints secrets.
 set -eu
 
@@ -79,7 +79,7 @@ sync_nodewarden() {
 
 case "$(state "$dst_dir")" in
   unlocked|locked)
-    # NODEWARDEN_URL (mise.local.toml) is where NodeWarden lives. When it moves
+    # NODEWARDEN_URL (joeblew999/local.env) is where NodeWarden lives. When it moves
     # there, sign in there once; until it answers there, keep using the old one.
     was="$(server "$dst_dir")"
     if ! same_url "$was" "$NODEWARDEN_URL"; then

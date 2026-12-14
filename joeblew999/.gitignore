@@ -1,0 +1,2 @@
+# This checkout only, never committed: NodeWarden's address (mise run setup writes it).
+local.env
