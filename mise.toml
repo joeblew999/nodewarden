@@ -187,7 +187,7 @@ shell       = "nu -c"
 quiet       = true
 run         = '''
 let secret = (^openssl rand -base64 48 | str trim)
-$secret | ^fnox set --global -p keychain NODEWARDEN_JWT_SECRET
+$secret | ^fnox set -p keychain NODEWARDEN_JWT_SECRET
 $secret | ^wrangler secret put JWT_SECRET
 print "  ✓ JWT_SECRET rotated; copy kept in the keychain as NODEWARDEN_JWT_SECRET"
 '''
@@ -234,3 +234,61 @@ run         = "nu scripts/bw-list.nu"
 description  = "Merge the latest upstream (shuaiplus/nodewarden) main into this checkout, then run the tests. Doesn't push or deploy; on a merge conflict it stops for you to resolve."
 run          = ["git fetch upstream --tags", "git merge --no-edit upstream/main"]
 depends_post = ["test"]
+
+# ── Vault: NodeWarden as the one password vault for every joeblew999 project ─
+# Each project lists the secrets it uses in its own fnox.toml and gets only
+# those. ~/.config/fnox/config.toml holds just the providers and the session.
+
+[tasks."vault:check"]
+description = "Check that every secret each joeblew999 project lists in its fnox.toml can actually be read. Reports readable/unreadable per project; values are never shown. Pass a project folder name to check just one. Takes a few minutes for all."
+usage       = 'arg "[project]" help="Only check this project (folder name under joeblew999/)"'
+shell       = "nu -c"
+quiet       = true
+run         = '''
+let root = ($env.HOME | path join "workspace/go/src/github.com/joeblew999")
+let only = ($env.usage_project? | default "")
+let files = (ls -a $root | where type == dir | get name | each {|d| $d | path join "fnox.toml" } | where {|f| $f | path exists } | sort)
+mut bad = 0
+for f in $files {
+  let dir = ($f | path dirname)
+  let project = ($dir | path basename)
+  if $only != "" and $project != $only { continue }
+  let names = (open $f | get -o secrets | default {} | columns)
+  let failed = ($names | where {|n| (do { cd $dir; ^fnox get $n | complete } | get exit_code) != 0 })
+  if ($failed | is-empty) {
+    print $"  ✓ ($project): all ($names | length) readable"
+  } else {
+    print -e $"  ✗ ($project): cannot read ($failed | str join ', ')"
+    $bad += 1
+  }
+}
+if $bad > 0 { exit 1 }
+'''
+
+# ── One-off: remove OrangeVault (delete this task once it has run) ──────────
+
+[tasks."orangevault:destroy"]
+description = "PERMANENTLY delete OrangeVault: the orangevault + orangevault-admin Workers (and their Durable Objects), the 'orangevault' D1 database, its KV cache, the 'orangevault-files' R2 bucket, and the joeblew999/orangevault + joeblew999/orangevault-admin GitHub repos. Local folders are kept. Safe to re-run."
+depends     = ["install"]
+confirm     = "PERMANENTLY delete OrangeVault: its Cloudflare server with all data, and both GitHub repos? This cannot be undone."
+raw         = true
+shell       = "nu -c"
+quiet       = true
+run         = '''
+def attempt [label: string, cmd: list<string>] {
+  print $"→ ($label)"
+  try { run-external ($cmd | first) ...($cmd | skip 1); print "  ✓ done"; true } catch { print -e "  ✗ did not complete (already gone, or see the message above)"; false }
+}
+attempt "Cloudflare Worker orangevault-admin" ["wrangler" "delete" "--name" "orangevault-admin" "--force"]
+attempt "Cloudflare Worker orangevault (and its Durable Objects)" ["wrangler" "delete" "--name" "orangevault" "--force"]
+attempt "D1 database orangevault" ["wrangler" "d1" "delete" "orangevault" "-y"]
+attempt "KV namespace (orangevault cache)" ["wrangler" "kv" "namespace" "delete" "--namespace-id" "b71ded4c59084b2897cd3a5007946670" "-y"]
+if not (attempt "R2 bucket orangevault-files" ["wrangler" "r2" "bucket" "delete" "orangevault-files"]) {
+  print "  R2 deletes only empty buckets, so every object is now set to expire within a day."
+  print "  Run `mise run orangevault:destroy` again tomorrow to delete the empty bucket."
+  attempt "R2 expire-everything rule" ["wrangler" "r2" "bucket" "lifecycle" "add" "orangevault-files" "expire-all" "--expire-days" "1" "-y"]
+}
+attempt "GitHub repo joeblew999/orangevault-admin" ["gh" "repo" "delete" "joeblew999/orangevault-admin" "--yes"]
+attempt "GitHub repo joeblew999/orangevault" ["gh" "repo" "delete" "joeblew999/orangevault" "--yes"]
+print "Done. The local orangevault/ and orangevault-admin/ folders are untouched."
+'''
