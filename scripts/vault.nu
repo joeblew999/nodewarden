@@ -28,7 +28,7 @@ const REMY_DEV = "Remy Sport/Dev"
 const REMY_SOCIAL = "Remy Sport/Social"
 const OLD_FOLDER = "fnox-secrets"            # the bitwarden.com folder fnox used before
 const KEEP_IN_KEYCHAIN = ["BW_SESSION"]      # the vault session itself can't live in the vault
-const RETIRED = ["vault" "orangevault" "orangevault-admin"]
+const RETIRED = ["vault" "orangevault" "orangevault-admin" "wingpost-fly"]   # retired projects: skipped (their secrets stay in NodeWarden)
 const PROFILE = "NodeWarden"                 # fnox bw profile: "<config dir>/Bitwarden CLI NodeWarden"
 
 def projects-root [] { $env.VAULT_PROJECTS_ROOT? | default ($env.HOME | path join "workspace/go/src/github.com/joeblew999") }
