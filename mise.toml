@@ -3,8 +3,9 @@
 #
 # Tasks that change production (deploy, deploy:rollback, db:restore,
 # secrets:rotate-jwt, vault:setup, edge:setup, edge:remove-site,
-# cleanup:doors-try) ask "are you sure?" first. Without a
-# terminal they refuse to run unless given --yes, so a person always says yes.
+# cleanup:doors-try) ask "are you sure?" first. Without a terminal they
+# refuse to run unless given --yes (mise --yes run <task>); an agent does that
+# only for a run the owner asked for, after showing what it will change.
 #
 # wrangler is the version pinned in package-lock.json (node_modules/.bin is
 # on PATH below), and it uses its own Cloudflare login (mise run cf:login).

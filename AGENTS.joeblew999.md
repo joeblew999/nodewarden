@@ -13,9 +13,12 @@ Claude Code enforces this with deny rules in `.claude/settings.json`.
 
 Tasks that change production (`deploy`, `deploy:rollback`, `db:restore`,
 `secrets:rotate-jwt`, `vault:setup`, `edge:setup`, `edge:remove-site`,
-`cleanup:doors-try`) ask for confirmation and refuse to run
-without a terminal unless given `--yes`. Agents never pass `--yes`: a person
-runs these. Everything else is safe for an agent to run.
+`cleanup:doors-try`) ask for confirmation and refuse to run without a terminal
+unless given `--yes` (`mise --yes run <task>`). An agent passes `--yes` only to
+run one the owner asked for in the conversation, after showing what it will
+change (its preview or status task), and reports the result. Tasks that ask
+for the master password or API key (`vault:setup`, `vault:unlock`) are the
+owner's to run. Everything else is safe for an agent to run.
 
 ## The one vault for every joeblew999 project
 
