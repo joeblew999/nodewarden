@@ -2,8 +2,8 @@
 # here, run with `mise run <task>`. `mise tasks` lists them.
 #
 # Tasks that change production (deploy, deploy:rollback, db:restore,
-# secrets:rotate-jwt, vault:setup, edge:setup, edge:remove-site,
-# cleanup:doors-try) ask "are you sure?" first. Without a terminal they
+# secrets:rotate-jwt, vault:setup, edge:setup,
+# edge:remove-site) ask "are you sure?" first. Without a terminal they
 # refuse to run unless given --yes (mise --yes run <task>); an agent does that
 # only for a run the owner asked for, after showing what it will change.
 #
@@ -180,19 +180,6 @@ description = "Delete everything edge:site lists for a hostname: its rules, rout
 usage       = 'arg "<host>" help="Hostname to remove, e.g. old.example.com"'
 confirm     = "Delete everything on Cloudflare for {{usage.host}} (run mise run edge:site {{usage.host}} first to see it)? Deleted Workers can't be restored."
 run         = 'nu scripts/edge.nu remove-site "$usage_host"'
-
-# One-off: retire the old doors-try experiment (remove these two tasks after).
-
-[tasks."cleanup:doors-try:preview"]
-description = "Show everything cleanup:doors-try would delete: doors.ubuntusoftware.net with its rate-limit rule and Cloudflare Tunnel, the doors-try apps on Fly.io, and the GitHub repo joeblew999/doors-try. Read-only. Needs vault:unlock."
-tools       = { flyctl = "0.5.27" }
-run         = "nu scripts/cleanup-doors-try.nu preview"
-
-[tasks."cleanup:doors-try"]
-description = "Delete the old doors-try experiment everywhere: its Fly.io apps (machines and volumes), doors.ubuntusoftware.net with its rate-limit rule and Cloudflare Tunnel, and the GitHub repo joeblew999/doors-try. Can't be undone. Needs vault:unlock."
-confirm     = "Delete doors-try for good: its Fly.io apps, doors.ubuntusoftware.net and its tunnel on Cloudflare, and the GitHub repo joeblew999/doors-try?"
-tools       = { flyctl = "0.5.27" }
-run         = "nu scripts/cleanup-doors-try.nu run"
 
 # ── Production database ─────────────────────────────────────────────────────
 

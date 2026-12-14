@@ -12,8 +12,7 @@ through `mise run <task>`. Never call `wrangler`, `npm`, `npx`, `node`, `bw`,
 Claude Code enforces this with deny rules in `.claude/settings.json`.
 
 Tasks that change production (`deploy`, `deploy:rollback`, `db:restore`,
-`secrets:rotate-jwt`, `vault:setup`, `edge:setup`, `edge:remove-site`,
-`cleanup:doors-try`) ask for confirmation and refuse to run without a terminal
+`secrets:rotate-jwt`, `vault:setup`, `edge:setup`, `edge:remove-site`) ask for confirmation and refuse to run without a terminal
 unless given `--yes` (`mise --yes run <task>`). An agent passes `--yes` only to
 run one the owner asked for in the conversation, after showing what it will
 change (its preview or status task), and reports the result. Tasks that ask
