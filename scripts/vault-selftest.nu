@@ -41,6 +41,38 @@ def wipe [dir: string, s: string] {
   }
 }
 
+# The test account's personal API key, fetched the way the web vault does it
+# (sign in with the master password hash, then ask for the key).
+def test-api-key [url: string] {
+  let pre = (http post --insecure --content-type application/json $"($url)/identity/accounts/prelogin" {email: $EMAIL})
+  let iters = ($pre | get -o kdfIterations | default ($pre | get -o KdfIterations) | into string)
+  let hash = (^python3 -I -c "import hashlib,base64,sys; pw,em,it=sys.argv[1],sys.argv[2],int(sys.argv[3]); mk=hashlib.pbkdf2_hmac('sha256',pw.encode(),em.lower().encode(),it,32); print(base64.b64encode(hashlib.pbkdf2_hmac('sha256',mk,pw.encode(),1,32)).decode())" $PW $EMAIL $iters | str trim)
+  let tok = (http post --insecure --content-type application/x-www-form-urlencoded $"($url)/identity/connect/token" {
+    grant_type: "password", username: $EMAIL, password: $hash, scope: "api offline_access",
+    client_id: "cli", deviceType: "8", deviceIdentifier: (random uuid), deviceName: "selftest"})
+  let key = (http post --insecure --content-type application/json -H [Authorization $"Bearer ($tok.access_token)"] $"($url)/api/accounts/api-key" {masterPasswordHash: $hash})
+  let uid = ($tok.access_token | split row "." | get 1 | decode base64 --url --nopad | decode | from json | get sub)
+  {client_id: $"user.($uid)", client_secret: ($key | get -o apiKey | default ($key | get -o ApiKey))}
+}
+
+# Runs `nu vault.nu <cmd>` at a real terminal prompt and types the answers, the
+# way a person does (prompts must be visible for this to work).
+def at-prompt [env_run: record, base: string, vault: string, cmd: string, answers: list] {
+  let exp = ($base | path join "drive.exp")
+  let lines = ($answers | enumerate | each {|a| $"expect -ex \"($a.item.0)\" { sleep 0.5; send \"$env\(SELFTEST_A($a.index)\)\\r\" } timeout { puts \"\\nTIMEOUT waiting for ($a.item.0)\"; exit 9 }" })
+  (["set timeout 60" $"log_file -noappend ($env.FILE_PWD | path dirname | path join '.wrangler/selftest/prompt-transcript.log')" $"spawn sh ($vault | path dirname | path join 'vault-session.sh') ($cmd)"] | append $lines | append ["expect eof" "catch wait result" "exit [lindex $result 3]"]) | str join "\n" | save -f $exp
+  let typed = ($answers | enumerate | reduce -f {} {|a, acc| $acc | insert $"SELFTEST_A($a.index)" $a.item.1 })
+  with-env ($env_run | merge $typed) { do { cd $base; ^expect $exp } | complete }
+}
+
+# Runs a command line in a real terminal, as you would type it. Fails (exit 7)
+# if anything stops to ask y/n, since nobody would be there to answer.
+def in-terminal [env_run: record, base: string, cmdline: string] {
+  let exp = ($base | path join "term.exp")
+  ["set timeout 60" $"log_file -noappend ($env.FILE_PWD | path dirname | path join '.wrangler/selftest/terminal-transcript.log')" $"spawn sh -c {($cmdline)}" "expect -ex \"(y/n)\" { puts \"\nASKED y/n\"; exit 7 } timeout { puts \"\nTIMEOUT\"; exit 9 } eof" "catch wait result" "exit [lindex $result 3]"] | str join "\n" | save -f $exp
+  with-env $env_run { do { cd $base; ^expect $exp } | complete }
+}
+
 def main [] {
   let vault = ($env.FILE_PWD | path join "vault.nu")
   let base = (mktemp -d)
@@ -76,12 +108,17 @@ def main [] {
     fields: [{name: "pin", value: "1234", type: 1}],
     login: {username: "u@example.com", password: "pw-web", totp: "JBSWY3DPEHPK3PXP", uris: [{match: null, uri: "https://example.com/login"}]}} | ignore
   mk $src_dir $ss item {type: 2, name: "Loose note", notes: "note body", favorite: false, reprompt: 0, folderId: null, fields: [], secureNote: {type: 0}} | ignore
-  let ds = (login $dst_dir $DST_URL)
-  wipe $dst_dir $ds
+  let ds0 = (login $dst_dir $DST_URL)
+  wipe $dst_dir $ds0
+  let key = (test-api-key $DST_URL)
+  # the target CLI starts signed out, so setup has to sign in at the prompts
+  with-env {BITWARDENCLI_APPDATA_DIR: $dst_dir, NODE_TLS_REJECT_UNAUTHORIZED: "0"} { ^bw logout | complete | ignore }
 
   # ── run the real setup against the test world
   print "running vault setup against the test world…"
-  let run = (with-env ($env_test | merge {VAULT_SOURCE_SESSION: $ss, VAULT_TARGET_SESSION: $ds}) { do { cd $base; ^nu $vault setup } | complete })
+  let run = (at-prompt ($env_test | reject BW_NOINTERACTION | merge {VAULT_SOURCE_SESSION: $ss}) $base $vault "setup" [
+    ["client_id:" $key.client_id] ["client_secret:" $key.client_secret] ["Master password:" $PW]])
+  let ds = (with-env $env_test { do { cd $base; ^fnox get BW_SESSION } | complete | get stdout | str trim })
   print ($run.stdout | lines | each {|l| $"  │ ($l)" } | str join "\n")
   if ($run.stderr | str trim | is-not-empty) { print ($run.stderr | lines | each {|l| $"  │ ! ($l)" } | str join "\n") }
 
@@ -116,6 +153,9 @@ def main [] {
     let got = (reads $t ($root | path join $r.0) $r.1 $r.2)
     if $got.exit_code != 0 or ($got.stdout | str trim) != $r.3 { $fails = ($fails | append $"fnox in ($r.0) cannot read ($r.1) from NodeWarden") }
   }
+  # the same read in a terminal, as daily use: answers at once, asks nothing
+  let term = (in-terminal ($t | reject -o FNOX_NON_INTERACTIVE BW_NOINTERACTION) $base $"cd '($root | path join proj-a)' && fnox get A_ONLY")
+  if $term.exit_code != 0 or not ($term.stdout | str contains "a-only-value") { $fails = ($fails | append $"in a terminal, fnox get A_ONLY did not answer by itself \(exit ($term.exit_code)\)") }
   if (reads $t ($root | path join "proj-b") B_BAD "").exit_code == 0 { $fails = ($fails | append "B_BAD should be missing before vault:set") }
   if not ($run.stdout =~ 'vault:set MISSING_ONE') { $fails = ($fails | append "setup did not report MISSING_ONE as missing") }
 
@@ -123,6 +163,16 @@ def main [] {
   with-env ($t | merge {VAULT_VALUE: "missing-value"}) { do { cd $base; ^nu $vault set MISSING_ONE } | complete | ignore }
   let got = (reads $t ($root | path join "proj-b") B_BAD "")
   if $got.exit_code != 0 or ($got.stdout | str trim) != "missing-value" { $fails = ($fails | append "vault:set MISSING_ONE did not make proj-b readable") }
+
+  # daily use: lock, unlock at the prompt (master password only), read again
+  with-env $t { do { cd $base; ^nu $vault lock } | complete | ignore }
+  if (reads $t ($root | path join "proj-a") A_ONLY "").exit_code == 0 and ((with-env $t { do { cd $base; ^nu $vault status } | complete }).stdout =~ 'unlocked') { $fails = ($fails | append "vault:lock left NodeWarden unlocked") }
+  let un = (at-prompt ($env_test | reject BW_NOINTERACTION) $base $vault "unlock" [["Master password:" $PW]])
+  if not ($un.stdout =~ 'NodeWarden unlocked') { $fails = ($fails | append "vault:unlock at the prompt failed") }
+  let ds = (with-env $env_test { do { cd $base; ^fnox get BW_SESSION } | complete | get stdout | str trim })
+  let t = ($env_test | merge {VAULT_TARGET_SESSION: $ds})
+  let got = (reads $t ($root | path join "proj-a") A_ONLY "")
+  if $got.exit_code != 0 or ($got.stdout | str trim) != "a-only-value" { $fails = ($fails | append "after lock + unlock, proj-a cannot read A_ONLY") }
 
   # re-running is safe: nothing copied twice, nothing left to switch
   let again = (with-env $t { do { cd $base; ^nu $vault setup } | complete })

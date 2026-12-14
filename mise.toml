@@ -2,8 +2,8 @@
 # here, run with `mise run <task>`. `mise tasks` lists them.
 #
 # Tasks that change production (deploy, deploy:rollback, db:restore,
-# secrets:rotate-jwt, vault:setup, cleanup:old-vaults) ask "are you sure?" first. Without a terminal they
-# refuse to run unless given --yes, so a person always says yes to them.
+# secrets:rotate-jwt, vault:setup) ask "are you sure?" first. Without a
+# terminal they refuse to run unless given --yes, so a person always says yes.
 #
 # wrangler is the version pinned in package-lock.json (node_modules/.bin is
 # on PATH below), and it uses its own Cloudflare login (mise run cf:login).
@@ -222,10 +222,10 @@ depends_post = ["test"]
 # never printed.
 
 [tasks."vault:setup"]
-description = "ONE-TIME MOVE: copy everything from bitwarden.com into NodeWarden (project secrets into their folders, website logins keep theirs, keychain-only project secrets too), switch every project's fnox.toml to NodeWarden (old files backed up), check every project, then sign the command line out of bitwarden.com. Asks for your NodeWarden sign-in; bitwarden.com itself is only read. Safe to re-run."
+description = "ONE-TIME MOVE: copy everything from bitwarden.com into NodeWarden (project secrets into their folders, website logins keep theirs, keychain-only project secrets too), switch every project's fnox.toml to NodeWarden (old files backed up), check every project, then sign the command line out of bitwarden.com. First time on this Mac it asks for your NodeWarden API key (Settings → API Key; the command line can't use passkeys), then your master password; bitwarden.com is only read. Safe to re-run."
 confirm     = "Copy your vault from bitwarden.com into NodeWarden and switch every project over to it?"
 raw         = true
-run         = "nu scripts/vault.nu setup"
+run         = "sh scripts/vault-session.sh setup"
 
 [tasks."vault:plan"]
 description = "Show which NodeWarden folder each project secret goes in and which projects use it (names only). Read-only."
@@ -236,9 +236,9 @@ description = "Show, as a diff, exactly how vault:setup will change every projec
 run         = "nu scripts/vault.nu preview"
 
 [tasks."vault:unlock"]
-description = "Unlock NodeWarden for the command line and fnox (asks for your master password; signs in first if needed). The session stays in the macOS keychain until vault:lock."
+description = "Unlock NodeWarden for the command line and fnox (asks for your master password; the first time on a Mac also your API key, since the command line can't use passkeys). The session stays in the macOS keychain until vault:lock."
 raw         = true
-run         = "nu scripts/vault.nu unlock"
+run         = "sh scripts/vault-session.sh unlock"
 
 [tasks."vault:lock"]
 description = "Lock NodeWarden on this Mac: no project or task can read secrets until vault:unlock."
@@ -289,28 +289,6 @@ In the Chrome window that opened \(profile \"Remy Sport\"\):
   4. Settings → Notifications: turn on \"Ask to add login\" and \"Ask to save and use passkeys\".
 Then sign in to each Remy Sport social site in this profile; when Bitwarden asks
 \"Save login?\", choose Select folder… → Remy Sport/Social, then Save."
-'''
-
-# ── One-off cleanup (delete this task once it has run) ──────────────────────
-
-[tasks."cleanup:old-vaults"]
-description = "PERMANENTLY delete the joeblew999/vault GitHub repo, and move the local vault/, orangevault/ and orangevault-admin/ folders to the Trash (recoverable until you empty it). The nested nodewarden clone's work is already saved as branch backup/vault-nested-clone-2026-12-14."
-confirm     = "Delete the joeblew999/vault GitHub repo and move the vault, orangevault and orangevault-admin folders to the Trash?"
-raw         = true
-shell       = "nu -c"
-quiet       = true
-run         = '''
-let root = ($env.HOME | path join "workspace/go/src/github.com/joeblew999")
-print "→ GitHub repo joeblew999/vault"
-try { ^gh repo delete joeblew999/vault --yes; print "  ✓ deleted" } catch { print -e "  ✗ not deleted (already gone, or see the message above)" }
-for name in [vault orangevault orangevault-admin] {
-  let src = ($root | path join $name)
-  if ($src | path exists) {
-    let dst = ($env.HOME | path join ".Trash" $"($name)-(date now | format date '%Y-%m-%d-%H%M%S')")
-    mv $src $dst
-    print $"  ✓ ($name)/ moved to the Trash"
-  }
-}
 '''
 
 # ── Self-test (local only: production, your keychain and real config untouched)

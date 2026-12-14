@@ -15,6 +15,11 @@
 # provider (~/.config/fnox/config.toml) and its own through a "project"
 # provider pointing at its folder. A project gets only what it lists.
 
+# fnox, when it sees a terminal, offers to run `bw unlock` if a read fails, and
+# waits for y/n. Every fnox call here captures its output, so that question
+# would be invisible and the task would hang: fnox here never asks.
+$env.FNOX_NON_INTERACTIVE = "1"
+
 const SHARED = "Shared"
 const UNUSED = "Unused"
 const PROJECTS = "Projects"
@@ -173,7 +178,22 @@ def rewrite-project [text: string, repo: string, plan: list, provs: record] {
   ($out | str join "\n") + "\n"
 }
 
+# In a terminal, fnox's first try at a read has no session yet, so it would stop
+# and ask "Run `bw unlock` to authenticate?" before its retry with the session
+# kept in the keychain. prompt_auth = false skips the question; if NodeWarden
+# really is locked the read fails and `mise run vault:unlock` fixes it.
+def no-auth-prompt [text: string] {
+  if ($text =~ '(?m)^\s*prompt_auth\s*=') { return $text }
+  ([
+    "# Never stop to ask \"Run `bw unlock`?\": reads use the NodeWarden session kept"
+    "# in the keychain. If NodeWarden is locked: mise run vault:unlock"
+    "prompt_auth = false"
+    ""
+  ] | str join "\n") + "\n" + $text
+}
+
 def rewrite-global [text: string] {
+  let text = (no-auth-prompt $text)
   if ($text =~ '(?m)^\s*\[providers\.shared\]') { return $text }
   let block = [
     "# NodeWarden (bw profile \"NodeWarden\"): secrets used by several projects."
@@ -247,30 +267,11 @@ def keychain-session [] {
 
 def same-url [a: any, b: string] { ($a | default "" | str trim -r -c "/") == ($b | str trim -r -c "/") }
 
-# A session for the account in `dir`: the keychain one if it fits, else sign in / unlock.
-def open-session [dir: string, label: string, url: any, preset: any] {
-  mkdir $dir
+# The session scripts/vault-session.sh unlocked (it does all the prompting, in
+# plain sh, so your keyboard reaches bw). Checked before use.
+def preset-session [dir: string, label: string, preset: any] {
   if ($preset | is-not-empty) and ((status-of $dir $preset).status == "unlocked") { return $preset }
-  let st = (status-of $dir "")
-  if $st.status == "unauthenticated" {
-    if $url == null { error make {msg: $"($label): the Bitwarden CLI is not signed in on this Mac, so nothing can be copied from it."} }
-    with-env {BITWARDENCLI_APPDATA_DIR: $dir} { ^bw config server $url | ignore }
-    print $"  Sign in to ($label) at ($url) \(email, master password, then your 2FA code\):"
-    let r = (with-env {BITWARDENCLI_APPDATA_DIR: $dir} { ^bw login --raw | complete })
-    if $r.exit_code != 0 {
-      error make {msg: $"($label) sign-in failed. No account yet? Create it at ($url) first, then run this again."}
-    }
-    return ($r.stdout | str trim)
-  }
-  if $url != null and not (same-url $st.serverUrl $url) {
-    error make {msg: $"($label): this Bitwarden CLI data folder is signed in to ($st.serverUrl), not ($url)."}
-  }
-  let cached = (keychain-session)
-  if ($cached | is-not-empty) and ((status-of $dir $cached).status == "unlocked") { return $cached }
-  print $"  Unlock ($label) \(($st.userEmail)\) with its master password:"
-  let r = (with-env {BITWARDENCLI_APPDATA_DIR: $dir} { ^bw unlock --raw | complete })
-  if $r.exit_code != 0 { error make {msg: $"($label): not unlocked"} }
-  $r.stdout | str trim
+  error make {msg: $"($label) is not unlocked. Run this through mise run vault:setup or vault:unlock."}
 }
 
 # The unlocked NodeWarden session from the keychain, or a clear error.
@@ -390,11 +391,11 @@ def "main setup" [] {
   print $"── 1/6 ($plan | length) secrets are listed by your projects \(mise run vault:plan shows where each goes\)"
 
   print "── 2/6 Sign in"
-  let dst = (open-session $dst_dir "NodeWarden" $env.NODEWARDEN_URL ($env.VAULT_TARGET_SESSION? | default ""))
+  let dst = (preset-session $dst_dir "NodeWarden" ($env.VAULT_TARGET_SESSION? | default ""))
   print "  ✓ NodeWarden unlocked"
   let src_st = (status-of $src_dir "")
   let have_src = ($src_st.status != "unauthenticated") and not (same-url $src_st.serverUrl $env.NODEWARDEN_URL)
-  let src = if $have_src { open-session $src_dir "bitwarden.com (the old vault)" null ($env.VAULT_SOURCE_SESSION? | default "") } else { "" }
+  let src = if $have_src { preset-session $src_dir "bitwarden.com (the old vault)" ($env.VAULT_SOURCE_SESSION? | default "") } else { "" }
   if $have_src { print "  ✓ bitwarden.com unlocked (read only: nothing there is changed)" } else { print "  - bitwarden.com: not signed in on this Mac; nothing to copy from it" }
 
   print "── 3/6 Copy into NodeWarden"
@@ -496,7 +497,7 @@ def "main setup" [] {
 # Unlock NodeWarden for the command line and fnox (session kept in the keychain).
 def "main unlock" [] {
   if not (switched) { error make {msg: "Projects still read from bitwarden.com. Run mise run vault:setup first: it unlocks NodeWarden as part of the move."} }
-  let s = (open-session (target-dir) "NodeWarden" $env.NODEWARDEN_URL ($env.VAULT_TARGET_SESSION? | default ""))
+  let s = (preset-session (target-dir) "NodeWarden" ($env.VAULT_TARGET_SESSION? | default ""))
   $s | ^fnox set --global -p keychain BW_SESSION | ignore
   do -i { ^fnox daemon clear } | complete | ignore
   print "  ✓ NodeWarden unlocked; session kept in the keychain until mise run vault:lock"

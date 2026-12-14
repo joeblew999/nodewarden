@@ -11,10 +11,10 @@ through `mise run <task>`. Never call `wrangler`, `npm`, `npx`, `node`, `bw`,
 `mise tasks` lists the tasks; each description says what it touches.
 Claude Code enforces this with deny rules in `.claude/settings.json`.
 
-Tasks that change production or delete things (`deploy`, `deploy:rollback`,
-`db:restore`, `secrets:rotate-jwt`, `vault:setup`, `cleanup:old-vaults`) ask
-for confirmation and refuse to run without a terminal unless given `--yes`. Agents never pass `--yes`: a
-person runs these. Everything else is safe for an agent to run.
+Tasks that change production (`deploy`, `deploy:rollback`, `db:restore`,
+`secrets:rotate-jwt`, `vault:setup`) ask for confirmation and refuse to run
+without a terminal unless given `--yes`. Agents never pass `--yes`: a person
+runs these. Everything else is safe for an agent to run.
 
 ## The one vault for every joeblew999 project
 
@@ -37,7 +37,14 @@ and its own folder through a `project` provider (bw profile `NodeWarden`).
 secrets back to it. `vault:plan` shows where each secret goes, `vault:check`
 confirms every project can read what it lists, `vault:set NAME` adds a value,
 `vault:list` shows names only. `vault:selftest` rehearses `vault:setup`
-against two throwaway local servers (`selftest:server 47871` / `47872`).
+against two throwaway local servers (`selftest:server 47871` / `47872`),
+typing at the real prompts.
+
+The command line can't use passkeys, so `scripts/vault-session.sh` signs it in
+with the personal API key (web vault → Settings → API Key) the first time on
+a Mac, then unlocks with the master password. It does all the prompting, in
+plain sh; `scripts/vault.nu` never asks anything and runs fnox with
+`FNOX_NON_INTERACTIVE=1`.
 NodeWarden has no organizations, so sharing a folder with another person needs
 a second account and a copy, not a shared collection.
 
@@ -48,7 +55,7 @@ rather than running the command by hand.
 ## Branches
 
 One branch: `main` = upstream `shuaiplus/nodewarden` + this fork's additions
-(`mise.toml`, `fnox.toml`, `scripts/vault*.nu`, this file, `CLAUDE.md`,
+(`mise.toml`, `fnox.toml`, `scripts/vault*`, this file, `CLAUDE.md`,
 `.claude/settings.json`, the D1 `database_id` in `wrangler.toml`).
 Update with `mise run upstream:sync`, then push.
 
