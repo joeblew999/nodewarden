@@ -69,22 +69,26 @@ def project-dirs [] {
   }
 }
 
-# Every secret entry of every project: repo, profile, key, item, kind.
+# Every secret entry of one project: repo, profile, key, item, kind, provider.
+def repo-entries [d: string, gprovs: record] {
+  let repo = ($d | path basename)
+  let cfg = (try { open ($d | path join "fnox.toml") } catch { print -e $"  ! ($repo)/fnox.toml does not parse; skipped"; {} })
+  let provs = ($gprovs | merge ($cfg | get -o providers | default {}))
+  let top = (secrets-of ($cfg | get -o secrets) "")
+  let profs = ($cfg | get -o profiles | default {} | transpose name body | each {|p| secrets-of ($p.body | get -o secrets) $p.name } | flatten)
+  $top | append $profs | each {|e|
+    let item = (spec-item $e.key $e.spec)
+    let kind = (spec-kind $e.spec $provs)
+    {repo: $repo, profile: $e.profile, key: $e.key, item: $item,
+     kind: (if $item in $KEEP_IN_KEYCHAIN { "keep" } else { $kind }),
+     provider: (if (is-record $e.spec) { $e.spec | get -o provider } else { null })}
+  }
+}
+
+# Every secret entry of every project.
 def entries [] {
   let gprovs = (open (global-config) | get -o providers | default {})
-  project-dirs | each {|d|
-    let repo = ($d | path basename)
-    let cfg = (try { open ($d | path join "fnox.toml") } catch { print -e $"  ! ($repo)/fnox.toml does not parse; skipped"; {} })
-    let provs = ($gprovs | merge ($cfg | get -o providers | default {}))
-    let top = (secrets-of ($cfg | get -o secrets) "")
-    let profs = ($cfg | get -o profiles | default {} | transpose name body | each {|p| secrets-of ($p.body | get -o secrets) $p.name } | flatten)
-    $top | append $profs | each {|e|
-      let item = (spec-item $e.key $e.spec)
-      let kind = (spec-kind $e.spec $provs)
-      {repo: $repo, profile: $e.profile, key: $e.key, item: $item,
-       kind: (if $item in $KEEP_IN_KEYCHAIN { "keep" } else { $kind })}
-    }
-  } | flatten
+  project-dirs | each {|d| repo-entries $d $gprovs } | flatten
 }
 
 def folder-for [repos: list<string>] {
@@ -495,6 +499,110 @@ def print-check [res: list] {
   }
 }
 
+# ── Audit: every repo against the one rule ───────────────────────────────────
+# The rule: a repo's secrets are listed in its fnox.toml and live in NodeWarden;
+# its fnox.toml itself says which folders they come from ("shared" = Shared,
+# "project" = its own); something in the repo reads them through fnox; no .env
+# or .dev.vars file holds secrets. The global fnox config holds only how this
+# Mac gets into NodeWarden. Reads names only, never values; changes nothing.
+
+const SECRET_FILES = [".env" ".env.local" ".env.secrets" ".dev.vars"]
+const NOT_SECRET = '(?i)(_name$|public)'   # a token's name, a public key
+const SECRETISH = '(?i)(secret|token|passw|_pass(_[a-z])?$|private|_key$|_key_|apikey|credential|otp$)'
+
+def all-repos [] {
+  ls -a (projects-root) | where type == dir | get name | sort | where {|d| $d | path join ".git" | path exists }
+}
+
+def problem [what: string, fix: string] { {what: $what, fix: $fix} }
+
+# Variable names in a dotenv-style file.
+def env-names [f: string] {
+  open --raw $f | lines | parse -r '^\s*(?:export\s+)?(?<n>[A-Za-z_][A-Za-z0-9_]*)\s*=' | get n | uniq
+}
+
+# Whether anything in the repo, besides fnox.toml and docs, reads secrets through fnox.
+def reads-fnox [d: string] {
+  let skip = ([".git" "node_modules" "target" "dist" ".wrangler" ".venv" "vendor"] | each {|x| $"--exclude-dir=($x)" })
+  (do { ^grep -rqIE --exclude=fnox.toml --exclude=*.md ...$skip 'fnox[[:space:]]+(exec|get|export|env|run)' $d } | complete).exit_code == 0
+}
+
+def audit-files [d: string, listed: list] {
+  $SECRET_FILES | each {|name|
+    let f = ($d | path join $name)
+    if not ($f | path exists) { return null }
+    let secret = (env-names $f | where {|n| ($n =~ $SECRETISH) and not ($n =~ $NOT_SECRET) })
+    if ($secret | is-empty) { return null }
+    let tracked = ((do { ^git -C $d ls-files --error-unmatch $name } | complete).exit_code == 0)
+    let note = if $tracked { " (and the file is committed to git!)" } else { "" }
+    let own = ($secret | where {|n| $n not-in $listed })
+    if ($own | is-empty) {
+      problem $"writes NodeWarden secrets into ($name), plain text on disk($note)" "read them through fnox exec instead (wrangler dev: CLOUDFLARE_INCLUDE_PROCESS_ENV=true)"
+    } else {
+      problem $"keeps secrets in ($name) instead of NodeWarden: ($own | str join ', ')($note)" "list them in fnox.toml, store each: mise run vault:set NAME, read them through fnox exec"
+    }
+  } | compact
+}
+
+def folder-name [nw: record, id: any] { $nw.folders | where id == $id | get -o 0.name | default "No Folder" }
+
+def audit-repo [d: string, gprovs: record, plan: list, nw: any] {
+  let f = ($d | path join "fnox.toml")
+  if not ($f | path exists) { return (audit-files $d []) }
+  let text = (open --raw $f)
+  let cfg = (try { $text | from toml } catch { null })
+  if $cfg == null { return [(problem "fnox.toml does not parse" "fix the TOML")] }
+  let es = (repo-entries $d $gprovs)
+  let vault = ($es | where kind in ["vault" "keychain"])
+  let own = ($cfg | get -o providers | default {} | columns)
+  mut out = []
+  for p in ($es | where kind != "keep" | get provider | compact | uniq | where {|p| $p not-in $own }) {
+    let g = ($gprovs | get -o $p)
+    $out = ($out | append (if $g == null {
+      problem $"uses provider \"($p)\", which nothing defines" $"define [providers.($p)] in fnox.toml"
+    } else {
+      problem $"\"($p)\" \(folder \"($g.folder? | default $g.type?)\"\) is defined only in this Mac's global fnox config" $"define [providers.($p)] in fnox.toml itself"
+    }))
+  }
+  for e in ($es | where kind == "keychain") {
+    $out = ($out | append (problem $"($e.key) still comes from the macOS keychain, not NodeWarden" "mise run vault:preview, then vault:setup"))
+  }
+  if ($vault | is-not-empty) and ($text =~ '(?m)^\s*#.*(-p keychain|(macOS|OS) keychain)') {
+    $out = ($out | append (problem "its comments still say the secrets live in the keychain" "replace them with the standard header: the folders, and mise run vault:set NAME"))
+  }
+  if ($vault | is-not-empty) and not (reads-fnox $d) {
+    $out = ($out | append (problem "lists secrets, but nothing in the repo reads them through fnox" "run the tasks that need them through fnox exec"))
+  }
+  if $nw != null {
+    for item in ($vault | get item | uniq) {
+      let want = (folder-of $plan $item)
+      let found = ($nw.items | where name == $item | each {|i| folder-name $nw $i.folderId })
+      if ($found | is-empty) {
+        $out = ($out | append (problem $"($item) is not in NodeWarden" $"mise run vault:set ($item)"))
+      } else if $want not-in $found {
+        $out = ($out | append (problem $"($item) is in \"($found | str join ', ')\" but is read from \"($want)\"" $"move it to \"($want)\""))
+      }
+    }
+  }
+  $out | append (audit-files $d ($es | get key))
+}
+
+def audit-global [] {
+  let g = (try { open (global-config) } catch { {} })
+  let provs = ($g | get -o providers | default {} | columns | where {|p| $p != "keychain" })
+  let secrets = ($g | get -o secrets | default {} | columns | where {|k| $k not-in $KEEP_IN_KEYCHAIN })
+  ($provs | each {|p| problem $"says where \"($p)\" secrets live; that belongs in each project's fnox.toml" "remove it here once every project defines it" })
+  | append ($secrets | each {|k| problem $"lists the secret ($k); each project lists its own" "remove it here" })
+}
+
+# Secrets in NodeWarden's project folders that no repo lists (website logins aside).
+def audit-unused [plan: list, nw: record] {
+  let used = ($plan | get item)
+  $nw.items | where {|i| ($i | get -o login.uris | default [] | is-empty) and ($i.name not-in $used) }
+  | each {|i| {name: $i.name, folder: (folder-name $nw $i.folderId)} }
+  | where {|r| $r.folder in [$SHARED $UNUSED $REMY_DEV] or ($r.folder starts-with $"($PROJECTS)/") }
+}
+
 # ── Commands ─────────────────────────────────────────────────────────────────
 
 def main [] { print "Use the mise tasks: mise tasks | grep vault:" }
@@ -775,6 +883,62 @@ def "main rename" [old: string, new: string] {
   if $r.exit_code != 0 { error make {msg: $"($old) not renamed: ($r.stderr | str trim)"} }
   do -i { ^fnox daemon clear } | complete | ignore
   print $"  ✓ ($old) → ($new)(if $folder == null { '' } else { $' in "($folder)"' })"
+}
+
+def "main audit" [] {
+  let gprovs = (try { open (global-config) | get -o providers | default {} } catch { {} })
+  let plan = (make-plan)
+  let nw = (nodewarden-index)
+  let results = (all-repos | each {|d|
+    let repo = ($d | path basename)
+    if $repo in $RETIRED { return {repo: $repo, state: "retired", problems: []} }
+    let probs = (audit-repo $d $gprovs $plan $nw)
+    let state = if ($probs | is-not-empty) { "fix" } else if ($d | path join "fnox.toml" | path exists) { "ok" } else { "none" }
+    {repo: $repo, state: $state, problems: $probs}
+  })
+  print $"Every repo in (short (projects-root)), against the rule: its secrets are listed in its"
+  print "fnox.toml, which itself says which NodeWarden folders they come from; they live in"
+  print "NodeWarden; the repo reads them through fnox; no .env or .dev.vars file holds secrets."
+  print ""
+  let fix = ($results | where state == "fix")
+  for r in $fix {
+    print $"✗ ($r.repo)"
+    for p in $r.problems { print $"    - ($p.what)"; print $"        fix: ($p.fix)" }
+  }
+  let ok = ($results | where state == "ok" | get repo)
+  print $"✓ ($ok | length) follow the rule(if ($ok | is-empty) { '' } else { ': ' + ($ok | str join ', ') })"
+  print $"✓ ($results | where state == 'none' | length) need no secrets"
+  let ret = ($results | where state == "retired" | get repo)
+  if ($ret | is-not-empty) { print $"– skipped, retired: ($ret | str join ', ')" }
+  print ""
+  let gp = (audit-global)
+  if ($gp | is-empty) {
+    print "✓ This Mac's global fnox config holds only how this Mac gets into NodeWarden"
+  } else {
+    print $"✗ This Mac's global fnox config \((short (global-config))\)"
+    for p in $gp { print $"    - ($p.what)"; print $"        fix: ($p.fix)" }
+  }
+  let unused = if $nw == null { [] } else { audit-unused $plan $nw }
+  if $nw == null {
+    print "! NodeWarden is locked, so what it holds wasn't checked: mise run vault:unlock"
+  } else if ($unused | is-empty) {
+    print "✓ NodeWarden holds no project secret that no repo lists"
+  } else {
+    print $"✗ NodeWarden: ($unused | length) secrets that no repo lists"
+    for g in ($unused | group-by folder | transpose folder rows) {
+      let old = ($g.folder | str replace $"($PROJECTS)/" "") in $RETIRED
+      print $"    - ($g.folder): ($g.rows | length)(if $old { ', a retired project' } else { '' })"
+    }
+    print "        names: mise run vault:list"
+  }
+  print ""
+  let n = ($fix | length)
+  if $n == 0 and ($gp | is-empty) and ($unused | is-empty) and $nw != null {
+    print "All good: everything follows the rule."
+  } else {
+    print $"Left to fix: ($n) repos(if ($gp | is-empty) { '' } else { ', the global fnox config' })(if ($unused | is-empty) { '' } else { $', ($unused | length) unused secrets' })."
+    exit 1
+  }
 }
 
 def "main check" [project?: string] {

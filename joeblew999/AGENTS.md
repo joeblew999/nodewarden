@@ -37,10 +37,19 @@ secrets it uses, and it gets only those. Folders in NodeWarden:
 | `Remy Sport/Social` | social media logins, saved from the "Remy Sport" Chrome profile |
 | `Unused` | old fnox secrets no project lists |
 
-A project's `fnox.toml` reads `Shared` through the global `shared` provider
-and its own folder through a `project` provider (bw profile `NodeWarden`).
-`~/.config/fnox/config.toml` holds only providers and `BW_SESSION`; never add
-secrets back to it. `vault:plan` shows where each secret goes, `vault:check`
+The rule for every repo (`vault:audit` checks all of them and NodeWarden, and
+lists only what breaks it, each with its fix):
+- its `fnox.toml` lists every secret it uses, and says itself which folders
+  they come from: `[providers.shared]` (folder `Shared`) and
+  `[providers.project]` (its own folder), both bw profile `NodeWarden`;
+- the values live in NodeWarden, nowhere else;
+- whatever needs them reads them through fnox (`fnox exec`; for `wrangler dev`
+  with `CLOUDFLARE_INCLUDE_PROCESS_ENV=true`), never via a `.env`/`.dev.vars`
+  file holding secrets.
+`~/.config/fnox/config.toml` holds only how this Mac gets into NodeWarden (the
+`keychain` provider and `BW_SESSION`, the daemon); never add secrets or
+folders to it. Until every repo defines `shared` itself, the global config
+still does (the audit says when it can go). `vault:plan` shows where each secret goes, `vault:check`
 confirms every project can read what it lists (and says why one can't),
 `vault:set NAME` adds a value, `vault:rename OLD NEW` adopts a secret saved
 under an older name,

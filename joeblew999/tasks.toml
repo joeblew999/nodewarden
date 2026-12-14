@@ -258,6 +258,10 @@ confirm     = "Copy your vault from bitwarden.com into NodeWarden and switch eve
 raw         = true
 run         = "sh joeblew999/vault-session.sh setup"
 
+["vault:audit"]
+description = "Check every joeblew999 repo and NodeWarden against the one rule (each repo's fnox.toml lists its secrets and says which NodeWarden folders they come from; they live in NodeWarden; the repo reads them through fnox; no .env/.dev.vars holds secrets) and list only what breaks it, each with its fix. Names only, changes nothing; exits 1 while anything is left to fix."
+run         = "nu joeblew999/vault.nu audit"
+
 ["vault:plan"]
 description = "Show which NodeWarden folder each project secret goes in and which projects use it (names only). Read-only."
 run         = "nu joeblew999/vault.nu plan"

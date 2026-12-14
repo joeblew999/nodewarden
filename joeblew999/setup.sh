@@ -53,6 +53,11 @@ step "5/6 Every project can read its secrets"
 if ! nu "$here/vault.nu" check; then
   echo "  ! Some secrets above are missing or unreadable; each line says why and what to run."
 fi
+if nu "$here/vault.nu" audit > /dev/null 2>&1; then
+  echo "  ✓ every repo follows the secrets rule (mise run vault:audit)"
+else
+  echo "  ! Some repos don't follow the secrets rule yet; the list and fixes: mise run vault:audit"
+fi
 
 step "6/6 Bitwarden apps"
 if [ -d /Applications/Bitwarden.app ]; then
