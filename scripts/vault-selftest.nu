@@ -187,7 +187,10 @@ def main [] {
   if $got.exit_code != 0 or ($got.stdout | str trim) != "a-only-value" { $fails = ($fails | append "after lock + unlock, proj-a cannot read A_ONLY") }
 
   # re-running is safe: nothing copied twice, nothing left to switch
-  let again = (with-env $t { do { cd $base; ^nu $vault setup } | complete })
+  # the old vault signed in again: still nothing to copy (renamed ones included)
+  with-env {BITWARDENCLI_APPDATA_DIR: $src_dir, NODE_TLS_REJECT_UNAUTHORIZED: "0"} { ^bw logout | complete | ignore }
+  let ss2 = (login $src_dir $SRC_URL)
+  let again = (with-env ($t | merge {VAULT_SOURCE_SESSION: $ss2}) { do { cd $base; ^nu $vault setup } | complete })
   if not ($again.stdout =~ 'copied: 0') { $fails = ($fails | append "second setup run copied something again") }
   if ($again.exit_code != 0) { $fails = ($fails | append "second setup run failed") }
   let dup = (bwj $dst_dir $ds list items | each {|i| $i | upsert folderId ($i.folderId? | default null) } | group-by name | transpose k v | where {|g| ($g.v | length) > 1 })

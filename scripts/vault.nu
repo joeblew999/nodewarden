@@ -509,7 +509,10 @@ def "main setup" [] {
     {item: $si, folder: $folder}
   })
   let folders = (ensure-folders $dst_dir $dst ($placed | get -o folder | default [] | append ($plan | get folder) | append [$SHARED $REMY_DEV $REMY_SOCIAL]))
-  let existing = (items-of $dst_dir $dst | each {|i| $"($i.folderId)|($i.name)|($i.type)" })
+  let dst_items = (items-of $dst_dir $dst)
+  let existing = ($dst_items | each {|i| $"($i.folderId)|($i.name)|($i.type)" })
+  # names vault:rename gave a new name to: never copied again under the old one
+  let adopted = ($dst_items | each {|i| $i.fields? | default [] | where name == "renamed_from" | get -o value } | flatten | compact)
   let drop_cols = [id organizationId collectionIds folderId revisionDate creationDate deletedDate object attachments passwordHistory]
   mut have = $existing
   mut created = 0
@@ -521,7 +524,7 @@ def "main setup" [] {
     let si = $p.item
     let fid = (folder-id $folders $p.folder)
     let key = $"($fid)|($si.name)|($si.type)"
-    if $key in $have { $skipped += 1; continue }
+    if $key in $have or $si.name in $adopted { $skipped += 1; continue }
     let clean = ($si | reject ...($drop_cols | where {|c| $c in ($si | columns) }) | insert folderId $fid)
     let clean = if (is-record ($clean | get -o login)) {
       $clean | update login ($clean.login | reject ...([fido2Credentials passwordRevisionDate] | where {|c| $c in ($clean.login | columns) }))
@@ -680,6 +683,18 @@ def "main rename" [old: string, new: string] {
   bwx $dir $s sync | ignore
   let items = (items-of $dir $s)
   let hits = ($items | where name == $old)
+  let marker = {name: "renamed_from", value: $old, type: 0}
+  if ($hits | is-empty) {
+    # Already renamed: make sure the old name is noted, so vault:setup never copies it again.
+    let done = ($items | where name == $new)
+    if ($done | length) != 1 { error make {msg: $"no item named ($old) in NodeWarden \(and ($done | length) named ($new)\)"} }
+    let f = ($done.0.fields? | default [])
+    if ($f | where name == "renamed_from" and value == $old | is-not-empty) { print $"  ✓ ($old) → ($new) already done"; return }
+    let r = ($done.0 | upsert fields ($f | append $marker) | to json -r | encode base64 | bwx-in $dir $s edit item $done.0.id)
+    if $r.exit_code != 0 { error make {msg: $"could not note the old name on ($new): ($r.stderr | str trim)"} }
+    print $"  ✓ ($old) → ($new) already done; old name noted"
+    return
+  }
   if ($hits | length) != 1 { error make {msg: $"expected exactly one item named ($old) in NodeWarden, found ($hits | length)"} }
   let taken = ($items | where name == $new)
   if ($taken | is-not-empty) {
@@ -691,10 +706,11 @@ def "main rename" [old: string, new: string] {
   }
   let folder = (folder-of (make-plan) $new)
   let fid = if $folder == null { $hits.0.folderId } else { folder-id (ensure-folders $dir $s [$folder]) $folder }
-  let r = ($hits.0 | upsert name $new | upsert folderId $fid | to json -r | encode base64 | bwx-in $dir $s edit item $hits.0.id)
+  let fields = ($hits.0.fields? | default [] | append $marker)
+  let r = ($hits.0 | upsert name $new | upsert folderId $fid | upsert fields $fields | to json -r | encode base64 | bwx-in $dir $s edit item $hits.0.id)
   if $r.exit_code != 0 { error make {msg: $"($old) not renamed: ($r.stderr | str trim)"} }
   do -i { ^fnox daemon clear } | complete | ignore
-  print $"  ✓ ($old) → ($new)(if $folder == null { '' } else { $' in \"($folder)\"' })"
+  print $"  ✓ ($old) → ($new)(if $folder == null { '' } else { $' in "($folder)"' })"
 }
 
 def "main check" [project?: string] {
