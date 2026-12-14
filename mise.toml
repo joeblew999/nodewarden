@@ -264,31 +264,3 @@ for f in $files {
 }
 if $bad > 0 { exit 1 }
 '''
-
-# ── One-off: remove OrangeVault (delete this task once it has run) ──────────
-
-[tasks."orangevault:destroy"]
-description = "PERMANENTLY delete OrangeVault: the orangevault + orangevault-admin Workers (and their Durable Objects), the 'orangevault' D1 database, its KV cache, the 'orangevault-files' R2 bucket, and the joeblew999/orangevault + joeblew999/orangevault-admin GitHub repos. Local folders are kept. Safe to re-run."
-depends     = ["install"]
-confirm     = "PERMANENTLY delete OrangeVault: its Cloudflare server with all data, and both GitHub repos? This cannot be undone."
-raw         = true
-shell       = "nu -c"
-quiet       = true
-run         = '''
-def attempt [label: string, cmd: list<string>] {
-  print $"→ ($label)"
-  try { run-external ($cmd | first) ...($cmd | skip 1); print "  ✓ done"; true } catch { print -e "  ✗ did not complete (already gone, or see the message above)"; false }
-}
-attempt "Cloudflare Worker orangevault-admin" ["wrangler" "delete" "--name" "orangevault-admin" "--force"]
-attempt "Cloudflare Worker orangevault (and its Durable Objects)" ["wrangler" "delete" "--name" "orangevault" "--force"]
-attempt "D1 database orangevault" ["wrangler" "d1" "delete" "orangevault" "-y"]
-attempt "KV namespace (orangevault cache)" ["wrangler" "kv" "namespace" "delete" "--namespace-id" "b71ded4c59084b2897cd3a5007946670" "-y"]
-if not (attempt "R2 bucket orangevault-files" ["wrangler" "r2" "bucket" "delete" "orangevault-files"]) {
-  print "  R2 deletes only empty buckets, so every object is now set to expire within a day."
-  print "  Run `mise run orangevault:destroy` again tomorrow to delete the empty bucket."
-  attempt "R2 expire-everything rule" ["wrangler" "r2" "bucket" "lifecycle" "add" "orangevault-files" "expire-all" "--expire-days" "1" "-y"]
-}
-attempt "GitHub repo joeblew999/orangevault-admin" ["gh" "repo" "delete" "joeblew999/orangevault-admin" "--yes"]
-attempt "GitHub repo joeblew999/orangevault" ["gh" "repo" "delete" "joeblew999/orangevault" "--yes"]
-print "Done. The local orangevault/ and orangevault-admin/ folders are untouched."
-'''

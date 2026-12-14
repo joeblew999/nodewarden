@@ -12,7 +12,7 @@ through `mise run <task>`. Never call `wrangler`, `npm`, `npx`, `node`, `bw`,
 Claude Code enforces this with deny rules in `.claude/settings.json`.
 
 Tasks that change production (`deploy`, `deploy:rollback`, `db:restore`,
-`secrets:rotate-jwt`, `orangevault:destroy`) ask for confirmation and refuse to
+`secrets:rotate-jwt`) ask for confirmation and refuse to
 run without a terminal unless given `--yes`. Agents never pass `--yes`: a
 person runs these. Everything else is safe for an agent to run.
 
