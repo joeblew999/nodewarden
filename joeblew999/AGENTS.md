@@ -45,7 +45,9 @@ lists only what breaks it, each with its fix):
 - the values live in NodeWarden, nowhere else;
 - whatever needs them reads them through fnox (`fnox exec`; for `wrangler dev`
   with `CLOUDFLARE_INCLUDE_PROCESS_ENV=true`), never via a `.env`/`.dev.vars`
-  file holding secrets.
+  file holding secrets. A throwaway value a repo's own setup makes on this
+  Mac (a local auth secret, a dev VAPID pair) is not a vault secret: `LOCAL_ONLY`
+  in `joeblew999/vault.nu` lists each, with what makes it.
 `~/.config/fnox/config.toml` holds only how this Mac gets into NodeWarden (the
 `keychain` provider and `BW_SESSION`, the daemon); never add secrets or
 folders to it. Until every repo defines `shared` itself, the global config

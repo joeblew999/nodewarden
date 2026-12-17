@@ -28,7 +28,7 @@ const REMY_DEV = "Remy Sport/Dev"
 const REMY_SOCIAL = "Remy Sport/Social"
 const OLD_FOLDER = "fnox-secrets"            # the bitwarden.com folder fnox used before
 const KEEP_IN_KEYCHAIN = ["BW_SESSION"]      # the vault session itself can't live in the vault
-const RETIRED = ["vault" "orangevault" "orangevault-admin" "wingpost-fly"]   # retired projects: skipped (their secrets stay in NodeWarden)
+const RETIRED = ["vault" "orangevault" "orangevault-admin" "wingpost-fly" "remy-video"]   # retired projects: skipped (their secrets stay in NodeWarden)
 const PROFILE = "NodeWarden"                 # fnox bw profile: "<config dir>/Bitwarden CLI NodeWarden"
 
 def projects-root [] { $env.VAULT_PROJECTS_ROOT? | default ($env.HOME | path join "workspace/go/src/github.com/joeblew999") }
@@ -525,6 +525,23 @@ def print-check [res: list] {
 # Mac gets into NodeWarden. Reads names only, never values; changes nothing.
 
 const SECRET_FILES = [".env" ".env.local" ".env.secrets" ".dev.vars"]
+# Values a repo's own setup makes on this Mac and keeps in its .env/.dev.vars:
+# throwaway, different in every checkout, never copied from NodeWarden, so not
+# vault secrets (the owner, 2026-12-17). The audit leaves these names alone in
+# that repo; a real secret there is still flagged. What makes each:
+#   remy-sport, remy-sport-void: the old `bun run setup` (a random BETTER_AUTH_SECRET,
+#     a VAPID pair, TEST_OTP = the demo code committed in src/shared/environment.ts);
+#     the relay tokens: `vp run live` (scripts/live.ts)
+#   remy-auth: `vp run local` (apps/remy-auth/scripts/local.ts), a random one
+#   cloudflare-ping: a random one for `vp preview` (its README)
+#   affiliate-tracking: `vp run setup` (examples/scripts/setup.ts)
+const LOCAL_ONLY = {
+  "remy-sport": ["BETTER_AUTH_SECRET" "TEST_OTP" "VAPID_PRIVATE_KEY" "MOQ_RELAY_TOKEN" "MOQ_RELAY_TOKEN_SUBSCRIBE"]
+  "remy-sport-void": ["BETTER_AUTH_SECRET" "TEST_OTP" "VAPID_PRIVATE_KEY"]
+  "remy-auth": ["BETTER_AUTH_SECRET"]
+  "cloudflare-ping": ["BETTER_AUTH_SECRET"]
+  "affiliate-tracking": ["HUB_ADMIN_PASSWORD"]
+}
 # The vault's own login. fnox needs BW_SESSION to read NodeWarden, but a command
 # run through fnox exec must never get it: with the bw data folder it decrypts
 # the whole vault. Nor the API key. `env = false` keeps a secret out of exec.
@@ -558,7 +575,7 @@ def env-names [f: string] {
 # Whether anything in the repo, besides fnox.toml and docs, reads secrets through fnox.
 def reads-fnox [d: string] {
   let skip = ([".git" "node_modules" "target" "dist" ".wrangler" ".venv" "vendor"] | each {|x| $"--exclude-dir=($x)" })
-  (do { ^grep -rqIE --exclude=fnox.toml --exclude=*.md ...$skip 'fnox[[:space:]]+(exec|get|export|env|run)' $d } | complete).exit_code == 0
+  (do { ^grep -rqIE --exclude=fnox.toml --exclude=*.md ...$skip '(fnox[[:space:]]+(exec|get|export|env|run)|"fnox",[[:space:]]*\[?[[:space:]]*"(exec|get|export|env|run)")' $d } | complete).exit_code == 0
 }
 
 # Files in the repo (not docs, not fnox.toml) with a command that saves a secret
@@ -567,15 +584,16 @@ def reads-fnox [d: string] {
 # and a line marked "vault:allow-keychain" with the reason (e.g. a test's own keychain).
 def keychain-writers [d: string] {
   let skip = ([".git" "node_modules" "target" "dist" ".wrangler" ".venv" "vendor"] | each {|x| $"--exclude-dir=($x)" })
-  let r = (do { ^grep -rInE --exclude=fnox.toml --exclude=*.md ...$skip '(fnox[[:space:]]+set[^#]*-p[[:space:]]*keychain|security[[:space:]]+add-generic-password|"fnox",[[:space:]]*"set"[^#]*"keychain"|"security",[[:space:]]*"add-generic-password")' $d } | complete)
+  let r = (do { ^grep -rInE --exclude=fnox.toml --exclude=*.md ...$skip '(fnox[[:space:]]+set[^#]*-p[[:space:]]*keychain|security[[:space:]]+add-generic-password|"fnox",[[:space:]]*\[?[[:space:]]*"set"[^#]*"keychain"|"security",[[:space:]]*"add-generic-password")' $d } | complete)
   $r.stdout | lines | where {|l| not ($l =~ 'BW_SESSION|vault:allow-keychain') } | each {|l| $l | split row ":" | first | path relative-to $d } | uniq
 }
 
 def audit-files [d: string, listed: list] {
-  $SECRET_FILES | each {|name|
+  let local = ($LOCAL_ONLY | get -o ($d | path basename) | default [])
+  let top = ($SECRET_FILES | each {|name|
     let f = ($d | path join $name)
     if not ($f | path exists) { return null }
-    let secret = (env-names $f | where {|n| ($n =~ $SECRETISH) and not ($n =~ $NOT_SECRET) })
+    let secret = (env-names $f | where {|n| ($n =~ $SECRETISH) and not ($n =~ $NOT_SECRET) and ($n not-in $local) })
     if ($secret | is-empty) { return null }
     let tracked = ((do { ^git -C $d ls-files --error-unmatch $name } | complete).exit_code == 0)
     let note = if $tracked { " (and the file is committed to git!)" } else { "" }
@@ -585,7 +603,24 @@ def audit-files [d: string, listed: list] {
     } else {
       problem $"keeps secrets in ($name) instead of NodeWarden: ($own | str join ', ')($note)" "list them in fnox.toml, store each: mise run vault:set NAME, read them through fnox exec"
     }
-  } | compact
+  } | compact)
+  # Deeper down (a Worker's own folder, an example app, a vendored clone) only a
+  # copy of a secret the repo lists counts: the rest are those folders' own local values.
+  let nested = (nested-secret-files $d | each {|rel|
+    let copied = (env-names ($d | path join $rel) | where {|n| ($n in $listed) and ($n not-in $local) and ($n =~ $SECRETISH) and not ($n =~ $NOT_SECRET) })
+    if ($copied | is-empty) { null } else {
+      problem $"writes NodeWarden secrets into ($rel), plain text on disk: ($copied | str join ', ')" "read them through fnox exec instead (wrangler dev: CLOUDFLARE_INCLUDE_PROCESS_ENV=true)"
+    }
+  } | compact)
+  $top | append $nested
+}
+
+# .env-style files below the repo's top level (up to 3 folders down), build and
+# dependency folders skipped.
+def nested-secret-files [d: string] {
+  let names = ($SECRET_FILES | each {|n| ["-name" $n "-o"] } | flatten | drop 1)
+  let r = (do { ^find $d -maxdepth 4 '(' -name node_modules -o -name .git -o -name target -o -name dist -o -name .wrangler -o -name .claude -o -name .src -o -name vendor ')' -prune -o '(' ...$names ')' -type f -print } | complete)
+  $r.stdout | lines | each {|p| $p | path relative-to $d } | where {|p| ($p | str contains "/") }
 }
 
 def folder-name [nw: record, id: any] { $nw.folders | where id == $id | get -o 0.name | default "No Folder" }
