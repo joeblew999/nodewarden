@@ -32,6 +32,21 @@ const RETIRED = ["vault" "orangevault" "orangevault-admin" "wingpost-fly"]   # r
 const PROFILE = "NodeWarden"                 # fnox bw profile: "<config dir>/Bitwarden CLI NodeWarden"
 
 def projects-root [] { $env.VAULT_PROJECTS_ROOT? | default ($env.HOME | path join "workspace/go/src/github.com/joeblew999") }
+# Checkouts outside projects-root whose secrets live in NodeWarden too, such as
+# someone else's repo cloned to run here: VAULT_EXTRA_REPOS in joeblew999/local.env
+# (this Mac only), absolute paths separated by ":". Each is known by its folder
+# name, as the repos in projects-root are, so its own folder is Projects/<name>.
+def extra-repos [] {
+  $env.VAULT_EXTRA_REPOS? | default "" | split row ":" | each {|p| $p | str trim } | where {|p| $p != "" }
+  | each {|p| $p | path expand } | where {|p| $p | path exists }
+}
+def repo-dir [repo: string] {
+  extra-repos | where {|d| ($d | path basename) == $repo } | get -o 0 | default (projects-root | path join $repo)
+}
+# Every folder that may hold a project: projects-root's, then the extra ones.
+def candidate-dirs [] {
+  ls -a (projects-root) | where type == dir | get name | append (extra-repos) | uniq | sort
+}
 def fnox-dir [] { $env.FNOX_CONFIG_DIR? | default ($env.HOME | path join ".config/fnox") }
 def global-config [] { fnox-dir | path join "config.toml" }
 def target-dir [] { $env.NODEWARDEN_BW_DIR }
@@ -64,7 +79,7 @@ def secrets-of [s: any, profile: string] {
 }
 
 def project-dirs [] {
-  ls -a (projects-root) | where type == dir | get name | sort | where {|d|
+  candidate-dirs | where {|d|
     ($d | path join "fnox.toml" | path exists) and (($d | path basename) not-in $RETIRED)
   }
 }
@@ -225,7 +240,8 @@ def rewrite-global [text: string] {
     if $line in $ours { continue }
     $out = ($out | append $line)
   }
-  ($out | str join "\n") + "\n"
+  # A session line written before env = false: fnox exec handed it to every command.
+  (($out | str join "\n") + "\n") | str replace -r '(?m)^(\s*BW_SESSION\s*=\s*\{\s*provider\s*=\s*"keychain"\s*,\s*value\s*=\s*"BW_SESSION")\s*\}' '${1}, env = false }'
 }
 
 # The global fnox config a Mac needs to read from NodeWarden: never ask to
@@ -238,7 +254,7 @@ def ensure-global [text: string] {
     $t = $t + $"\n[providers.keychain]\ntype = \"keychain\"\nservice = \"($service)\"\n"
   }
   if not ($t =~ '(?m)^\s*BW_SESSION\s*=') {
-    let line = 'BW_SESSION = { provider = "keychain", value = "BW_SESSION" }'
+    let line = 'BW_SESSION = { provider = "keychain", value = "BW_SESSION", env = false }  # used to reach NodeWarden, never passed to commands'
     $t = (if ($t =~ '(?m)^\s*\[secrets\]') { $t | str replace -r '(?m)^(\s*\[secrets\]\s*)$' $"$1\n($line)" } else { $t + $"\n# Only the vault session is global: each project lists its own secrets.\n[secrets]\n($line)\n" })
   }
   if not ($t =~ '(?m)^\s*\[daemon\]') {
@@ -254,7 +270,7 @@ def planned-changes [plan: list] {
   let gprovs = (open $gpath | get -o providers | default {})
   let repos = ($plan | get repos | flatten | uniq | sort)
   let projects = ($repos | each {|repo|
-    let f = (projects-root | path join $repo "fnox.toml")
+    let f = (repo-dir $repo | path join "fnox.toml")
     let text = (open --raw $f)
     let provs = ($gprovs | merge (open $f | get -o providers | default {}))
     {path: $f, old: $text, new: (standardize-text ($f | path dirname) (rewrite-project $text $repo $plan $provs) $gprovs)}
@@ -509,17 +525,30 @@ def print-check [res: list] {
 # Mac gets into NodeWarden. Reads names only, never values; changes nothing.
 
 const SECRET_FILES = [".env" ".env.local" ".env.secrets" ".dev.vars"]
+# The vault's own login. fnox needs BW_SESSION to read NodeWarden, but a command
+# run through fnox exec must never get it: with the bw data folder it decrypts
+# the whole vault. Nor the API key. `env = false` keeps a secret out of exec.
+const VAULT_LOGIN = ["BW_SESSION" "BW_CLIENTID" "BW_CLIENTSECRET"]
 const NOT_SECRET = '(?i)(_name$|public)'   # a token's name, a public key
 const SECRETISH = '(?i)(secret|token|passw|_pass(_[a-z])?$|private|_key$|_key_|apikey|credential|otp$)'
 
 # Git repos, and any other folder with a fnox.toml (which then isn't in a repo).
 def all-repos [] {
-  ls -a (projects-root) | where type == dir | get name | sort | where {|d|
+  candidate-dirs | where {|d|
     ($d | path join ".git" | path exists) or ($d | path join "fnox.toml" | path exists)
   }
 }
 
 def problem [what: string, fix: string] { {what: $what, fix: $fix} }
+
+# The vault-login secrets a fnox config would hand to every command fnox exec runs.
+def login-passed [cfg: record] {
+  let top = ($cfg | get -o secrets | default {})
+  let profs = ($cfg | get -o profiles | default {} | values | each {|p| $p | get -o secrets | default {} })
+  [$top] | append $profs | each {|s|
+    $s | transpose key spec | where {|e| ($e.key in $VAULT_LOGIN) and (not (is-record $e.spec) or (($e.spec | get -o env) != false)) } | get key
+  } | flatten | uniq
+}
 
 # Variable names in a dotenv-style file.
 def env-names [f: string] {
@@ -533,11 +562,12 @@ def reads-fnox [d: string] {
 }
 
 # Files in the repo (not docs, not fnox.toml) with a command that saves a secret
-# to the macOS keychain. Allowed: the vault session itself (BW_SESSION), and a
-# line marked "vault:allow-keychain" with the reason (e.g. a test's own keychain).
+# to the macOS keychain, as a shell command or as a program's exec arguments
+# ("fnox", "set", … "keychain"). Allowed: the vault session itself (BW_SESSION),
+# and a line marked "vault:allow-keychain" with the reason (e.g. a test's own keychain).
 def keychain-writers [d: string] {
   let skip = ([".git" "node_modules" "target" "dist" ".wrangler" ".venv" "vendor"] | each {|x| $"--exclude-dir=($x)" })
-  let r = (do { ^grep -rInE --exclude=fnox.toml --exclude=*.md ...$skip '(fnox[[:space:]]+set[^#]*-p[[:space:]]*keychain|security[[:space:]]+add-generic-password)' $d } | complete)
+  let r = (do { ^grep -rInE --exclude=fnox.toml --exclude=*.md ...$skip '(fnox[[:space:]]+set[^#]*-p[[:space:]]*keychain|security[[:space:]]+add-generic-password|"fnox",[[:space:]]*"set"[^#]*"keychain"|"security",[[:space:]]*"add-generic-password")' $d } | complete)
   $r.stdout | lines | where {|l| not ($l =~ 'BW_SESSION|vault:allow-keychain') } | each {|l| $l | split row ":" | first | path relative-to $d } | uniq
 }
 
@@ -572,7 +602,8 @@ def audit-repo [d: string, gprovs: record, plan: list, nw: any] {
   mut out = []
   if not ($d | path join ".git" | path exists) {
     $out = ($out | append (problem "isn't a git repo, so its fnox.toml is in no repo" "make it one (git init, push), or move its fnox.toml into the repo it belongs to"))
-  } else if (do { ^git -C $d ls-files --error-unmatch fnox.toml } | complete).exit_code != 0 {
+  } else if ($d not-in (extra-repos)) and (do { ^git -C $d ls-files --error-unmatch fnox.toml } | complete).exit_code != 0 {
+    # (An extra repo is someone else's: its fnox.toml stays a local file there.)
     $out = ($out | append (problem "fnox.toml isn't committed (git ignores it, or it was never added), so a fresh clone doesn't know its secrets" "commit it: it holds names only"))
   }
   for p in ($es | where kind != "keep" | get provider | compact | uniq | where {|p| $p not-in $own }) {
@@ -592,6 +623,10 @@ def audit-repo [d: string, gprovs: record, plan: list, nw: any] {
   let writers = (keychain-writers $d)
   if ($writers | is-not-empty) {
     $out = ($out | append (problem $"saves secrets to the macOS keychain instead of NodeWarden, in: ($writers | str join ', ')" "have it run mise run vault:set NAME (nodewarden repo) instead"))
+  }
+  let passed = (login-passed $cfg)
+  if ($passed | is-not-empty) {
+    $out = ($out | append (problem $"hands the vault's own login to every command fnox exec runs: ($passed | str join ', ')" "add env = false to each one's line in fnox.toml"))
   }
   if ($vault | is-not-empty) and not (reads-fnox $d) {
     $out = ($out | append (problem "lists secrets, but nothing in the repo reads them through fnox" "run the tasks that need them through fnox exec"))
@@ -616,6 +651,7 @@ def audit-global [] {
   let secrets = ($g | get -o secrets | default {} | columns | where {|k| $k not-in $KEEP_IN_KEYCHAIN })
   ($provs | each {|p| problem $"says where \"($p)\" secrets live; that belongs in each project's fnox.toml" "mise run vault:standardize --apply (keeps a backup)" })
   | append ($secrets | each {|k| problem $"lists the secret ($k); each project lists its own" "remove it here" })
+  | append (login-passed $g | each {|k| problem $"hands ($k), the vault's own login, to every command fnox exec runs" "add env = false to its line (mise run vault:standardize --apply does it)" })
 }
 
 # Secrets in NodeWarden's project folders that no repo lists (website logins aside).
@@ -926,6 +962,8 @@ def "main set" [name: string, --folder: string] {
 
 # Gives an item a new name (a secret saved under an older name than the one a
 # project now asks for) and moves it into the folder the projects expect.
+# With the same name twice it only moves the item there. One no project lists
+# goes to Unused (how a secret a project dropped is retired).
 # Values are never read out or printed. Undo: rename it back.
 def "main rename" [old: string, new: string] {
   let s = (session-or-fail)
@@ -946,7 +984,7 @@ def "main rename" [old: string, new: string] {
     return
   }
   if ($hits | length) != 1 { error make {msg: $"expected exactly one item named ($old) in NodeWarden, found ($hits | length)"} }
-  let taken = ($items | where name == $new)
+  let taken = ($items | where name == $new | where {|i| $old != $new })
   if ($taken | is-not-empty) {
     let empty = (($taken | length) == 1) and ($taken.0.type? == 1) and ($taken.0 | get -o login.password | is-empty)
     if not $empty { error make {msg: $"an item named ($new) already exists with a value; nothing changed"} }
@@ -954,13 +992,14 @@ def "main rename" [old: string, new: string] {
     let d = (bwx-in $dir $s delete item $taken.0.id)
     if $d.exit_code != 0 { error make {msg: $"could not remove the empty ($new) placeholder: ($d.stderr | str trim)"} }
   }
-  let folder = (folder-of (make-plan) $new)
-  let fid = if $folder == null { $hits.0.folderId } else { folder-id (ensure-folders $dir $s [$folder]) $folder }
-  let fields = ($hits.0.fields? | default [] | append $marker)
+  # No project lists it: it goes where such secrets wait, Unused.
+  let folder = (folder-of (make-plan) $new | default $UNUSED)
+  let fid = (folder-id (ensure-folders $dir $s [$folder]) $folder)
+  let fields = if $old == $new { $hits.0.fields? | default [] } else { $hits.0.fields? | default [] | append $marker }
   let r = ($hits.0 | upsert name $new | upsert folderId $fid | upsert fields $fields | to json -r | encode base64 | bwx-in $dir $s edit item $hits.0.id)
   if $r.exit_code != 0 { error make {msg: $"($old) not renamed: ($r.stderr | str trim)"} }
   do -i { ^fnox daemon clear } | complete | ignore
-  print $"  ✓ ($old) → ($new)(if $folder == null { '' } else { $' in "($folder)"' })"
+  print $"  ✓ (if $old == $new { $old } else { $"($old) → ($new)" }) in \"($folder)\""
 }
 
 # Brings every project's fnox.toml, and this Mac's global fnox config, to the
@@ -1008,7 +1047,8 @@ def "main audit" [] {
     let state = if ($probs | is-not-empty) { "fix" } else if ($d | path join "fnox.toml" | path exists) { "ok" } else { "none" }
     {repo: $repo, state: $state, problems: $probs}
   })
-  print $"Every repo in (short (projects-root)), against the rule: its secrets are listed in its"
+  let extras = (extra-repos | each {|d| short $d })
+  print $"Every repo in (short (projects-root))(if ($extras | is-empty) { '' } else { ' and ' + ($extras | str join ', ') + ' (VAULT_EXTRA_REPOS)' }), against the rule: its secrets are listed in its"
   print "fnox.toml, which itself says which NodeWarden folders they come from; they live in"
   print "NodeWarden; the repo reads them through fnox; no .env or .dev.vars file holds secrets."
   print ""

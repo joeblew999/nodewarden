@@ -315,7 +315,7 @@ raw         = true
 run         = 'nu joeblew999/vault.nu set "$usage_name" ${usage_folder:+--folder "$usage_folder"}'
 
 ["vault:rename"]
-description = "Rename one NodeWarden item (a secret saved under an older name than the one a project now asks for) and move it to the folder the projects expect for the new name. An empty placeholder under the new name is replaced. Values never shown. Usage: mise run vault:rename OLD NEW. Needs vault:unlock."
+description = "Rename one NodeWarden item (a secret saved under an older name than the one a project now asks for) and move it to the folder the projects expect for the new name (Unused when no project lists it; OLD = NEW only moves it). An empty placeholder under the new name is replaced. Values never shown. Usage: mise run vault:rename OLD NEW. Needs vault:unlock."
 usage       = '''
 arg "<old>" help="Current item name in NodeWarden"
 arg "<new>" help="Name a project's fnox.toml asks for"

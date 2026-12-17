@@ -115,7 +115,8 @@ def main [] {
   "[secrets]\nSHARED_X = { provider = \"bitwarden\", value = \"SHARED_X\" }\nREMY_KEY = { provider = \"bitwarden\", value = \"REMY_SECRET\" }\n\n# the profile's own comment\n[profiles.prof.secrets]\nP_SECRET = { provider = \"bitwarden\", value = \"P_SECRET\" }\n" | save ($root | path join "remy-test/fnox.toml")
   "[secrets]\nSHARED_X = { provider = \"bitwarden\", value = \"SHARED_X\" }\nB_BAD = { keychain = \"MISSING_ONE\" }\n" | save ($root | path join "proj-b/fnox.toml")
 
-  let env_test = {FNOX_CONFIG_DIR: $cfg, FNOX_DAEMON: "off", VAULT_PROJECTS_ROOT: $root, VAULT_SOURCE_DIR: $src_dir,
+  # VAULT_EXTRA_REPOS emptied: local.env's would point the rehearsal at real checkouts.
+  let env_test = {FNOX_CONFIG_DIR: $cfg, FNOX_DAEMON: "off", VAULT_PROJECTS_ROOT: $root, VAULT_EXTRA_REPOS: "", VAULT_SOURCE_DIR: $src_dir,
                   NODEWARDEN_BW_DIR: $dst_dir, BITWARDENCLI_APPDATA_DIR: $dst_dir, NODEWARDEN_URL: $DST_URL,
                   NODE_TLS_REJECT_UNAUTHORIZED: "0", NODE_NO_WARNINGS: "1", BW_NOINTERACTION: "true"}
 
@@ -261,6 +262,7 @@ def main [] {
   let fg = (reads ($fresh_env | merge {VAULT_TARGET_SESSION: $fs}) ($root | path join "proj-a") A_ONLY "")
   if $su.exit_code != 0 or not ($su.stdout =~ 'This Mac is set up') { $fails = ($fails | append $"mise run setup on a fresh Mac failed \(exit ($su.exit_code)\): see .wrangler/selftest/prompt-transcript.log") }
   if ($fcfg =~ '\[providers\.(shared|bitwarden)\]') or not ($fcfg =~ 'prompt_auth = false') or not ($fcfg =~ $'service = "($KC)-fresh"') { $fails = ($fails | append "setup on a fresh Mac did not write a complete fnox config") }
+  if not ($fcfg =~ '(?m)^BW_SESSION = \{[^}\n]*env = false') { $fails = ($fails | append "setup on a fresh Mac lets fnox exec hand BW_SESSION to every command (no env = false)") }
   if $fg.exit_code != 0 or ($fg.stdout | str trim) != "a-only-value" { $fails = ($fails | append $"after setup on a fresh Mac, proj-a cannot read A_ONLY: ($fg.stderr | lines | where {|l| $l !~ 'NODE_TLS|trace-warnings' } | last 4 | str join ' / ')") }
   with-env {BITWARDENCLI_APPDATA_DIR: ($fresh | path join "bw"), NODE_TLS_REJECT_UNAUTHORIZED: "0"} { ^bw logout | complete | ignore }
   do -i { ^security delete-generic-password -s $"($KC)-fresh" -a BW_SESSION } | complete | ignore

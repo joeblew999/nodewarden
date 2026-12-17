@@ -41,6 +41,6 @@ CLOUDFLARE_ACCOUNT_ID    = { provider = "shared", value = "CLOUDFLARE_ACCOUNT_ID
 NODEWARDEN_JWT_SECRET    = { provider = "project", value = "NODEWARDEN_JWT_SECRET" }
 
 # Bitwarden CLI credentials (used by bw:bootstrap to wire the CLI to NodeWarden).
-BW_CLIENTID              = { provider = "shared", value = "BW_CLIENTID" }
-BW_CLIENTSECRET          = { provider = "shared", value = "BW_CLIENTSECRET" }
-BW_SESSION               = { provider = "keychain", value = "BW_SESSION" }
+BW_CLIENTID              = { provider = "shared", value = "BW_CLIENTID", env = false }
+BW_CLIENTSECRET          = { provider = "shared", value = "BW_CLIENTSECRET", env = false }
+BW_SESSION               = { provider = "keychain", value = "BW_SESSION", env = false }
