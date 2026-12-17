@@ -4,11 +4,19 @@
 # ── This Mac ─────────────────────────────────────────────────────────────────
 
 ["check:scripts"]
-description = "Check that every Nushell and sh script in joeblew999/ parses, without running any of them. Changes nothing."
+description = "Check that Nushell and sh scripts parse, without running any of them: every one in joeblew999/, or the files given (any repo). Changes nothing."
+usage       = 'arg "[files]..." var=#true help="Scripts to check instead (.nu or .sh, absolute or relative paths)"'
 run         = '''
 set -e
-for f in joeblew999/*.nu; do nu --no-config-file -c "nu-check --debug '$f'" > /dev/null; echo "  ✓ $f"; done
-for f in joeblew999/*.sh; do sh -n "$f"; echo "  ✓ $f"; done
+if [ -n "${usage_files:-}" ]; then eval "set -- $usage_files"; else set -- joeblew999/*.nu joeblew999/*.sh; fi
+for f in "$@"; do
+  case "$f" in
+    *.nu) nu --no-config-file -c "nu-check --debug '$f'" > /dev/null ;;
+    *.sh|*/setup|*/mise-tasks/*) sh -n "$f" ;;
+    *) echo "  - $f: not a .nu or .sh file, skipped"; continue ;;
+  esac
+  echo "  ✓ $f"
+done
 '''
 
 [setup]
@@ -258,8 +266,13 @@ confirm     = "Copy your vault from bitwarden.com into NodeWarden and switch eve
 raw         = true
 run         = "sh joeblew999/vault-session.sh setup"
 
+["vault:install-global"]
+description = "Install the machine-wide `mise run vault:set NAME` (a mise file task in ~/.config/mise/tasks that hands over to this repo's vault:set), so every repo and its scripts can store a secret in NodeWarden. Run by setup; safe to re-run."
+hide        = true
+run         = "nu joeblew999/vault.nu install-global"
+
 ["vault:standardize"]
-description = "Give every joeblew999 repo's fnox.toml the standard header (which NodeWarden folders its secrets come from, how to add one) and its own [providers.shared], as vault:audit's rule asks. Shows the changes; writes them only with --apply. Touches no secret and no other text."
+description = "Bring every joeblew999 repo's fnox.toml to the standard (a header saying which NodeWarden folders its secrets come from and how to add one; its own [providers.shared]) and this Mac's global fnox config to only its login to NodeWarden, as vault:audit's rule asks. Shows the changes; writes them only with --apply (global config backed up). Touches no secret."
 usage       = 'flag "--apply" help="write the changes (without it, only show them)"'
 run         = 'if [ "${usage_apply:-false}" = true ]; then nu joeblew999/vault.nu standardize --apply; else nu joeblew999/vault.nu standardize; fi'
 

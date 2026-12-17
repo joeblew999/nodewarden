@@ -41,6 +41,8 @@ echo "  ✓ NodeWarden answers at $url"
 step "3/6 Command line and projects → NodeWarden"
 sh "$here/vault-session.sh" unlock
 
+nu "$here/vault.nu" install-global
+
 step "4/6 Cloudflare (to deploy and manage NodeWarden from this Mac)"
 if (cd "$root" && wrangler whoami 2>/dev/null) | grep -q 'You are logged in'; then
   echo "  ✓ wrangler is signed in to Cloudflare"

@@ -260,7 +260,7 @@ def main [] {
   let fs = (with-env $fresh_env { do { cd $base; ^fnox get BW_SESSION } | complete | get stdout | str trim })
   let fg = (reads ($fresh_env | merge {VAULT_TARGET_SESSION: $fs}) ($root | path join "proj-a") A_ONLY "")
   if $su.exit_code != 0 or not ($su.stdout =~ 'This Mac is set up') { $fails = ($fails | append $"mise run setup on a fresh Mac failed \(exit ($su.exit_code)\): see .wrangler/selftest/prompt-transcript.log") }
-  if not ($fcfg =~ '\[providers\.shared\]') or not ($fcfg =~ 'prompt_auth = false') or not ($fcfg =~ $'service = "($KC)-fresh"') { $fails = ($fails | append "setup on a fresh Mac did not write a complete fnox config") }
+  if ($fcfg =~ '\[providers\.(shared|bitwarden)\]') or not ($fcfg =~ 'prompt_auth = false') or not ($fcfg =~ $'service = "($KC)-fresh"') { $fails = ($fails | append "setup on a fresh Mac did not write a complete fnox config") }
   if $fg.exit_code != 0 or ($fg.stdout | str trim) != "a-only-value" { $fails = ($fails | append $"after setup on a fresh Mac, proj-a cannot read A_ONLY: ($fg.stderr | lines | where {|l| $l !~ 'NODE_TLS|trace-warnings' } | last 4 | str join ' / ')") }
   with-env {BITWARDENCLI_APPDATA_DIR: ($fresh | path join "bw"), NODE_TLS_REJECT_UNAUTHORIZED: "0"} { ^bw logout | complete | ignore }
   do -i { ^security delete-generic-password -s $"($KC)-fresh" -a BW_SESSION } | complete | ignore

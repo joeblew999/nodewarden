@@ -73,6 +73,10 @@ def project-dirs [] {
 def repo-entries [d: string, gprovs: record] {
   let repo = ($d | path basename)
   let cfg = (try { open ($d | path join "fnox.toml") } catch { print -e $"  ! ($repo)/fnox.toml does not parse; skipped"; {} })
+  cfg-entries $repo $cfg $gprovs
+}
+
+def cfg-entries [repo: string, cfg: record, gprovs: record] {
   let provs = ($gprovs | merge ($cfg | get -o providers | default {}))
   let top = (secrets-of ($cfg | get -o secrets) "")
   let profs = ($cfg | get -o profiles | default {} | transpose name body | each {|p| secrets-of ($p.body | get -o secrets) $p.name } | flatten)
@@ -200,40 +204,33 @@ def no-auth-prompt [text: string] {
   ] | str join "\n") + "\n" + $text
 }
 
+# The global fnox config holds only how this Mac gets into NodeWarden. Where
+# secrets live is each project's business: its fnox.toml defines "shared" and
+# "project" itself. So this drops the old bitwarden.com provider and the
+# "shared" provider (with the comment lines setup once wrote above it).
 def rewrite-global [text: string] {
   let text = (no-auth-prompt $text)
-  if ($text =~ '(?m)^\s*\[providers\.shared\]') { return $text }
-  let block = [
+  let ours = [
     "# NodeWarden (bw profile \"NodeWarden\"): secrets used by several projects."
     "# Each project reads its own folder through a \"project\" provider in its fnox.toml."
-    "[providers.shared]"
-    'type    = "bitwarden"'
-    $"profile = \"($PROFILE)\""
-    $"folder  = \"($SHARED)\""
   ]
   mut out = []
   mut dropping = false
-  mut placed = false
   for line in ($text | lines) {
-    if ($line =~ '^\s*\[providers\.bitwarden\]') {
-      $dropping = true
-      $placed = true
-      $out = ($out | append $block)
-      continue
-    }
+    if ($line =~ '^\s*\[providers\.(bitwarden|shared)\]') { $dropping = true; continue }
     if $dropping {
       if ($line =~ '^\s*[a-z_]+\s*=') { continue }
       $dropping = false
     }
+    if $line in $ours { continue }
     $out = ($out | append $line)
   }
-  if not $placed { $out = ($out | append "" | append $block) }
   ($out | str join "\n") + "\n"
 }
 
 # The global fnox config a Mac needs to read from NodeWarden: never ask to
-# unlock, the vault session in the keychain, the Shared folder, and the daemon
-# that keeps resolved values between commands. Keeps whatever else is there.
+# unlock, the vault session in the keychain, and the daemon that keeps resolved
+# values between commands. Keeps whatever else is there.
 def ensure-global [text: string] {
   mut t = (rewrite-global $text)
   if not ($t =~ '(?m)^\s*\[providers\.keychain\]') {
@@ -260,7 +257,7 @@ def planned-changes [plan: list] {
     let f = (projects-root | path join $repo "fnox.toml")
     let text = (open --raw $f)
     let provs = ($gprovs | merge (open $f | get -o providers | default {}))
-    {path: $f, old: $text, new: (rewrite-project $text $repo $plan $provs)}
+    {path: $f, old: $text, new: (standardize-text ($f | path dirname) (rewrite-project $text $repo $plan $provs) $gprovs)}
   })
   let gtext = (open --raw $gpath)
   $projects | append {path: $gpath, old: $gtext, new: (rewrite-global $gtext)} | where {|c| $c.old != $c.new }
@@ -321,7 +318,12 @@ def session-or-fail [] {
   $s
 }
 
-def switched [] { (open --raw (global-config)) =~ '(?m)^\s*\[providers\.shared\]' }
+# Projects read from NodeWarden once the global config holds the vault session
+# and no longer has the old bitwarden.com provider.
+def switched [] {
+  let t = (try { open --raw (global-config) } catch { "" })
+  (not ($t =~ '(?m)^\s*\[providers\.bitwarden\]')) and ($t =~ '(?m)^\s*BW_SESSION\s*=')
+}
 
 # Creates any missing folder (parents first); returns table name, id.
 def ensure-folders [dir: string, session: string, names: list] {
@@ -612,7 +614,7 @@ def audit-global [] {
   let g = (try { open (global-config) } catch { {} })
   let provs = ($g | get -o providers | default {} | columns | where {|p| $p != "keychain" })
   let secrets = ($g | get -o secrets | default {} | columns | where {|k| $k not-in $KEEP_IN_KEYCHAIN })
-  ($provs | each {|p| problem $"says where \"($p)\" secrets live; that belongs in each project's fnox.toml" "remove it here once every project defines it" })
+  ($provs | each {|p| problem $"says where \"($p)\" secrets live; that belongs in each project's fnox.toml" "mise run vault:standardize --apply (keeps a backup)" })
   | append ($secrets | each {|k| problem $"lists the secret ($k); each project lists its own" "remove it here" })
 }
 
@@ -663,7 +665,7 @@ def insert-before-sections [lines: list, block: list] {
 # [providers.shared] defined in the file. Changes no secret and no other text.
 def standardize-text [d: string, text: string, gprovs: record] {
   let cfg = (try { $text | from toml } catch { return $text })
-  let uses = (repo-entries $d $gprovs | where kind in ["vault" "keychain"] | get provider | compact | uniq | where {|p| $p in ["shared" "project"] })
+  let uses = (cfg-entries ($d | path basename) $cfg $gprovs | where kind != "keep" | get provider | compact | uniq | where {|p| $p in ["shared" "project"] })
   if ($uses | is-empty) { return $text }
   mut lines = ($text | lines)
   let s = ($lines | enumerate | where item == $STD_START | get -o 0.index)
@@ -961,15 +963,18 @@ def "main rename" [old: string, new: string] {
   print $"  ✓ ($old) → ($new)(if $folder == null { '' } else { $' in "($folder)"' })"
 }
 
-# Brings every project's fnox.toml to the standard; shows the change, writes it with --apply.
+# Brings every project's fnox.toml, and this Mac's global fnox config, to the
+# standard; shows the change, writes it with --apply (the global one backed up).
 def "main standardize" [--apply] {
-  let gprovs = (open (global-config) | get -o providers | default {})
+  let g = (global-config)
+  let gprovs = (open $g | get -o providers | default {})
+  let gold = (open --raw $g)
   let changes = (project-dirs | each {|d|
     let f = ($d | path join "fnox.toml")
     let old = (open --raw $f)
     {path: $f, old: $old, new: (standardize-text $d $old $gprovs)}
-  } | where {|c| $c.old != $c.new })
-  if ($changes | is-empty) { print "✓ Every fnox.toml already has the standard header and its own providers."; return }
+  } | append {path: $g, old: $gold, new: (ensure-global $gold)} | where {|c| $c.old != $c.new })
+  if ($changes | is-empty) { print "✓ Every fnox.toml has the standard header and its own providers; the global config holds only this Mac's login."; return }
   # Safety: the result must parse and list exactly the same secrets.
   for c in $changes {
     let a = ($c.old | from toml)
@@ -983,8 +988,13 @@ def "main standardize" [--apply] {
     print $"($changes | length) fnox.toml files would change. Write them: mise run vault:standardize --apply"
     return
   }
-  for c in $changes { $c.new | save -f $c.path; print $"  ✓ (short $c.path)" }
-  print $"($changes | length) files written; commit them in each repo."
+  for c in $changes {
+    if $c.path == $g { $c.old | save -f $"($g).backup-(date now | format date '%Y-%m-%d-%H%M%S')" }
+    $c.new | save -f $c.path
+    print $"  ✓ (short $c.path)(if $c.path == $g { ' (old one backed up)' } else { '' })"
+  }
+  do -i { ^fnox daemon clear } | complete | ignore
+  print $"($changes | length) files written; commit the fnox.toml ones in each repo."
 }
 
 def "main audit" [] {
@@ -1041,6 +1051,28 @@ def "main audit" [] {
     print $"Left to fix: ($n) repos(if ($gp | is-empty) { '' } else { ', the global fnox config' })(if ($unused | is-empty) { '' } else { $', ($unused | length) unused secrets' })."
     exit 1
   }
+}
+
+# The machine-wide `mise run vault:set NAME`: a mise file task in this Mac's mise
+# config that hands over to this repo's vault:set, so any repo (and its scripts)
+# can store a secret in NodeWarden. fnox can't: its Bitwarden provider only reads.
+def "main install-global" [] {
+  let dir = ($env.MISE_CONFIG_DIR? | default ($env.HOME | path join ".config/mise") | path join "tasks/vault")
+  let f = ($dir | path join "set")
+  let root = ($env.FILE_PWD | path dirname)
+  let text = ([
+    "#!/bin/sh"
+    "#MISE description=\"Store or replace one secret in NodeWarden, the joeblew999 vault, in the folder of the project(s) that list it. Asks for the value, hidden (a script can pass it in VAULT_VALUE). Works in every repo: hands over to the nodewarden repo's vault:set. Installed by its mise run setup.\""
+    "#MISE raw=true"
+    "#USAGE arg \"<name>\" help=\"Secret name, as listed in a project's fnox.toml\""
+    "#USAGE flag \"--folder <folder>\" help=\"NodeWarden folder (only for a name no project lists)\""
+    $"exec mise -C '($root)' run vault:set \"$usage_name\" ${usage_folder:+--folder \"$usage_folder\"}"
+  ] | str join "\n") + "\n"
+  if ($f | path exists) and (open --raw $f) == $text { print $"  ✓ mise run vault:set works in every repo \((short $f)\)"; return }
+  mkdir $dir
+  $text | save -f $f
+  ^chmod +x $f
+  print $"  ✓ mise run vault:set now works in every repo \((short $f)\)"
 }
 
 def "main check" [project?: string] {
